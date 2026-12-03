@@ -336,7 +336,7 @@ pub fn switch_account(store: &mut AccountStore, target_id: &str) -> Result<Strin
         .position(|a| a.id == target_id)
         .ok_or_else(|| "找不到目标 Codex 账号".to_string())?;
 
-    process::stop_codex_desktop()?;
+    let stopped_exe = process::stop_codex_desktop()?;
 
     // 保存当前运行实例可能已轮换的最新 auth.json
     if let Ok(Some(current_auth)) = read_current_auth() {
@@ -362,9 +362,7 @@ pub fn switch_account(store: &mut AccountStore, target_id: &str) -> Result<Strin
     store.active_codex_id = Some(target.id.clone());
     save_store(store)?;
 
-    if let Some(app_path) = process::find_codex_app_path() {
-        process::launch_app(&app_path)?;
-    }
+    process::launch_codex_desktop(stopped_exe.as_deref())?;
 
     Ok(display)
 }
