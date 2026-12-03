@@ -149,6 +149,8 @@ pub fn capture_current_account(store: &mut AccountStore) -> Result<String, Strin
         if parsed.plan_type.is_some() {
             existing.plan_type = parsed.plan_type;
         }
+        existing.auth_expired = false;
+        existing.usage_error = None;
         existing.updated_at = now_unix_seconds();
         store.active_codex_id = Some(existing.id.clone());
         return Ok(existing.display_name());
@@ -163,6 +165,7 @@ pub fn capture_current_account(store: &mut AccountStore) -> Result<String, Strin
         auth_json,
         usage: None,
         usage_error: None,
+        auth_expired: false,
         updated_at: now_unix_seconds(),
     };
     let name = account.display_name();
@@ -187,17 +190,64 @@ struct RefreshTokenResponse {
     id_token: Option<String>,
 }
 
-pub async fn refresh_auth_if_needed(client: &Client, auth_json: &Value) -> Result<(Value, bool), String> {
-    let parsed = parse_auth_json(auth_json)?;
-    let needs_refresh = parsed
-        .exp
-        .is_some_and(|exp| exp <= now_unix_seconds() + 300);
+#[derive(Debug, Clone)]
+pub enum FetchUsageError {
+    AuthExpired(String),
+    Transient(String),
+}
+
+impl FetchUsageError {
+    pub fn is_auth_expired(&self) -> bool {
+        matches!(self, Self::AuthExpired(_))
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::AuthExpired(m) | Self::Transient(m) => m,
+        }
+    }
+}
+
+fn is_auth_invalid_status(status: reqwest::StatusCode, body: &str) -> bool {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::BAD_REQUEST {
+        let lower = body.to_ascii_lowercase();
+        return lower.contains("invalid_grant")
+            || lower.contains("refresh_token_reused")
+            || lower.contains("refresh_token_expired")
+            || lower.contains("token_revoked")
+            || lower.contains("token_expired")
+            || lower.contains("invalid_token")
+            || lower.contains("account_deactivated")
+            || lower.contains("deactivated")
+            || lower.contains("unauthorized");
+    }
+    false
+}
+
+async fn refresh_auth(
+    client: &Client,
+    auth_json: &Value,
+    force: bool,
+) -> Result<(Value, bool), FetchUsageError> {
+    let parsed = parse_auth_json(auth_json).map_err(FetchUsageError::AuthExpired)?;
+    let needs_refresh = force
+        || parsed
+            .exp
+            .is_some_and(|exp| exp <= now_unix_seconds() + 300);
 
     if !needs_refresh {
         return Ok((auth_json.clone(), false));
     }
 
     let Some(refresh_token) = parsed.refresh_token else {
+        if force {
+            return Err(FetchUsageError::AuthExpired(
+                "认证已失效且缺少 refresh_token，请重新登录".to_string(),
+            ));
+        }
         return Ok((auth_json.clone(), false));
     };
 
@@ -210,18 +260,28 @@ pub async fn refresh_auth_if_needed(client: &Client, auth_json: &Value) -> Resul
         ])
         .send()
         .await
-        .map_err(|e| format!("刷新令牌网络失败: {e}"))?;
+        .map_err(|e| FetchUsageError::Transient(format!("刷新令牌网络失败: {e}")))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("刷新令牌失败 HTTP {status}: {}", &body[..body.len().min(120)]));
+        let msg = format!(
+            "刷新令牌失败 HTTP {status}: {}",
+            &body[..body.len().min(120)]
+        );
+        if status == reqwest::StatusCode::BAD_REQUEST
+            || status == reqwest::StatusCode::UNAUTHORIZED
+            || status == reqwest::StatusCode::FORBIDDEN
+        {
+            return Err(FetchUsageError::AuthExpired(msg));
+        }
+        return Err(FetchUsageError::Transient(msg));
     }
 
     let refreshed: RefreshTokenResponse = resp
         .json()
         .await
-        .map_err(|e| format!("解析刷新响应失败: {e}"))?;
+        .map_err(|e| FetchUsageError::Transient(format!("解析刷新响应失败: {e}")))?;
 
     let mut updated = auth_json.clone();
     if let Some(tokens) = updated.get_mut("tokens").and_then(Value::as_object_mut) {
@@ -262,59 +322,90 @@ struct UsageWindowRaw {
     reset_at: i64,
 }
 
-pub async fn fetch_usage(client: &Client, auth_json: &Value) -> Result<(CodexUsage, Option<Value>), String> {
-    let (active_auth, changed) = refresh_auth_if_needed(client, auth_json).await?;
-    let parsed = parse_auth_json(&active_auth)?;
+pub async fn fetch_usage(
+    client: &Client,
+    auth_json: &Value,
+) -> Result<(CodexUsage, Option<Value>), FetchUsageError> {
+    let (mut active_auth, mut changed) = refresh_auth(client, auth_json, false).await?;
 
-    let mut last_err = String::new();
-    for url in USAGE_URLS {
-        let res = client
-            .get(url)
-            .bearer_auth(&parsed.access_token)
-            .header("ChatGPT-Account-Id", &parsed.account_id)
-            .send()
-            .await;
+    for attempt in 0..2 {
+        let parsed = parse_auth_json(&active_auth).map_err(FetchUsageError::AuthExpired)?;
+        let mut last_err = String::new();
+        let mut saw_unauthorized = false;
 
-        match res {
-            Ok(resp) if resp.status().is_success() => {
-                let data: UsageApiResponse = resp
-                    .json()
-                    .await
-                    .map_err(|e| format!("解析用量响应失败: {e}"))?;
+        for url in USAGE_URLS {
+            let res = client
+                .get(url)
+                .bearer_auth(&parsed.access_token)
+                .header("ChatGPT-Account-Id", &parsed.account_id)
+                .send()
+                .await;
 
-                let mut windows = Vec::new();
-                if let Some(rl) = data.rate_limit {
-                    if let Some(w) = rl.primary_window {
-                        windows.push(w);
+            match res {
+                Ok(resp) if resp.status().is_success() => {
+                    let data: UsageApiResponse = resp
+                        .json()
+                        .await
+                        .map_err(|e| FetchUsageError::Transient(format!("解析用量响应失败: {e}")))?;
+
+                    let mut windows = Vec::new();
+                    if let Some(rl) = data.rate_limit {
+                        if let Some(w) = rl.primary_window {
+                            windows.push(w);
+                        }
+                        if let Some(w) = rl.secondary_window {
+                            windows.push(w);
+                        }
                     }
-                    if let Some(w) = rl.secondary_window {
-                        windows.push(w);
-                    }
+
+                    let five_hour = pick_nearest_window(&windows, 18000);
+                    let one_week = pick_nearest_window(&windows, 604800);
+
+                    let usage = CodexUsage {
+                        fetched_at: now_unix_seconds(),
+                        plan_type: data.plan_type.or(parsed.plan_type),
+                        five_hour,
+                        one_week,
+                    };
+                    return Ok((usage, changed.then_some(active_auth)));
                 }
-
-                let five_hour = pick_nearest_window(&windows, 18000);
-                let one_week = pick_nearest_window(&windows, 604800);
-
-                let usage = CodexUsage {
-                    fetched_at: now_unix_seconds(),
-                    plan_type: data.plan_type.or(parsed.plan_type),
-                    five_hour,
-                    one_week,
-                };
-                return Ok((usage, changed.then_some(active_auth)));
-            }
-            Ok(resp) => {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                last_err = format!("HTTP {status}: {}", &body[..body.len().min(100)]);
-            }
-            Err(e) => {
-                last_err = e.to_string();
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    let detail = format!("HTTP {status}: {}", &body[..body.len().min(100)]);
+                    if is_auth_invalid_status(status, &body) {
+                        if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 && !changed {
+                            saw_unauthorized = true;
+                            last_err = detail;
+                            break;
+                        }
+                        return Err(FetchUsageError::AuthExpired(format!(
+                            "认证已失效: {detail}"
+                        )));
+                    }
+                    last_err = detail;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
             }
         }
+
+        if saw_unauthorized {
+            let (refreshed, _) = refresh_auth(client, &active_auth, true).await?;
+            active_auth = refreshed;
+            changed = true;
+            continue;
+        }
+
+        return Err(FetchUsageError::Transient(format!(
+            "获取 Codex 额度失败: {last_err}"
+        )));
     }
 
-    Err(format!("获取 Codex 额度失败: {last_err}"))
+    Err(FetchUsageError::AuthExpired(
+        "认证已失效，请重新登录".to_string(),
+    ))
 }
 
 fn pick_nearest_window(windows: &[UsageWindowRaw], target_secs: i64) -> Option<CodexQuotaWindow> {
@@ -417,6 +508,7 @@ pub async fn oauth_login_and_save(store: &mut AccountStore) -> Result<String, St
         if parsed.plan_type.is_some() {
             existing.plan_type = parsed.plan_type;
         }
+        existing.auth_expired = false;
         existing.usage_error = None;
         existing.updated_at = now_unix_seconds();
         existing.display_name()
@@ -429,6 +521,7 @@ pub async fn oauth_login_and_save(store: &mut AccountStore) -> Result<String, St
             auth_json,
             usage: None,
             usage_error: None,
+            auth_expired: false,
             updated_at: now_unix_seconds(),
         };
         let name = acc.display_name();
@@ -600,5 +693,29 @@ mod tests {
         assert_eq!(parsed.email.as_deref(), Some("user@example.com"));
         assert_eq!(parsed.plan_type.as_deref(), Some("plus"));
         assert_eq!(parsed.refresh_token.as_deref(), Some("rt-xyz"));
+    }
+
+    #[test]
+    fn detects_auth_invalid_responses() {
+        use super::is_auth_invalid_status;
+        use reqwest::StatusCode;
+
+        assert!(is_auth_invalid_status(StatusCode::UNAUTHORIZED, ""));
+        assert!(is_auth_invalid_status(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid_grant"}"#
+        ));
+        assert!(is_auth_invalid_status(
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"code":"account_deactivated"}}"#
+        ));
+        assert!(!is_auth_invalid_status(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limited"
+        ));
+        assert!(!is_auth_invalid_status(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server error"
+        ));
     }
 }

@@ -153,6 +153,8 @@ fn upsert_codex_account(store: &mut AccountStore, incoming: CodexAccount, summar
         if incoming.usage.is_some() {
             existing.usage = incoming.usage;
         }
+        existing.auth_expired = false;
+        existing.usage_error = None;
         existing.updated_at = now_unix_seconds();
         summary.codex_updated += 1;
     } else {
@@ -191,6 +193,7 @@ fn upsert_antigravity_account(
         if incoming.usage.is_some() {
             existing.usage = incoming.usage;
         }
+        existing.usage_error = None;
         existing.updated_at = now_unix_seconds();
         summary.antigravity_updated += 1;
     } else {
@@ -229,6 +232,7 @@ fn upsert_antigravity_ide_account(
         if incoming.usage.is_some() {
             existing.usage = incoming.usage;
         }
+        existing.usage_error = None;
         existing.updated_at = now_unix_seconds();
         summary.ide_updated += 1;
     } else {
@@ -316,6 +320,7 @@ fn try_import_codex_item(
             auth_json,
             usage: None,
             usage_error: None,
+            auth_expired: false,
             updated_at: now_unix_seconds(),
         },
         summary,
@@ -509,6 +514,7 @@ mod tests {
             auth_json: json!({}),
             usage: None,
             usage_error: None,
+            auth_expired: false,
             updated_at: 1,
         });
         store.codex_accounts.push(CodexAccount {
@@ -519,6 +525,7 @@ mod tests {
             auth_json: json!({}),
             usage: None,
             usage_error: None,
+            auth_expired: false,
             updated_at: 2,
         });
         store.active_codex_id = Some("c2".into());

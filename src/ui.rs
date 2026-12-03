@@ -58,6 +58,9 @@ pub fn refresh_store_quotas_blocking() -> Option<AccountStore> {
     let updated = tokio_rt().block_on(async move {
         if let Ok(client) = codex::create_http_client() {
             for account in &mut store.codex_accounts {
+                if account.auth_expired {
+                    continue;
+                }
                 match codex::fetch_usage(&client, &account.auth_json).await {
                     Ok((usage, refreshed_auth)) => {
                         if let Some(new_auth) = refreshed_auth {
@@ -67,10 +70,15 @@ pub fn refresh_store_quotas_blocking() -> Option<AccountStore> {
                             account.plan_type = usage.plan_type.clone();
                         }
                         account.usage = Some(usage);
+                        account.auth_expired = false;
                         account.usage_error = None;
                     }
                     Err(err) => {
-                        account.usage_error = Some(err);
+                        if err.is_auth_expired() {
+                            account.auth_expired = true;
+                            account.usage = None;
+                        }
+                        account.usage_error = Some(err.into_message());
                     }
                 }
             }
@@ -588,10 +596,15 @@ impl MainView {
                                             account.plan_type = usage.plan_type.clone();
                                         }
                                         account.usage = Some(usage);
+                                        account.auth_expired = false;
                                         account.usage_error = None;
                                     }
                                     Err(err) => {
-                                        account.usage_error = Some(err);
+                                        if err.is_auth_expired() {
+                                            account.auth_expired = true;
+                                            account.usage = None;
+                                        }
+                                        account.usage_error = Some(err.into_message());
                                     }
                                 }
                             }
@@ -846,6 +859,7 @@ impl MainView {
 
     fn render_codex_card(&self, account: &CodexAccount, cx: &mut Context<Self>) -> impl IntoElement {
         let is_active = self.store.active_codex_id.as_deref() == Some(account.id.as_str());
+        let is_expired = account.auth_expired;
         let id_switch = account.id.clone();
         let id_delete = account.id.clone();
 
@@ -861,7 +875,9 @@ impl MainView {
                 rgb(BG_CARD)
             })
             .border_1()
-            .border_color(if is_active {
+            .border_color(if is_expired {
+                rgb(0x7f1d1d)
+            } else if is_active {
                 rgb(BORDER_ACTIVE)
             } else {
                 rgb(BORDER_SUBTLE)
@@ -882,7 +898,9 @@ impl MainView {
                         div()
                             .size(px(8.0))
                             .rounded(px(4.0))
-                            .bg(if is_active {
+                            .bg(if is_expired {
+                                rgb(ACCENT_RED)
+                            } else if is_active {
                                 rgb(ACCENT_GREEN)
                             } else {
                                 rgb(TEXT_MUTED)
@@ -906,6 +924,19 @@ impl MainView {
                                 .text_color(rgb(0x93c5fd))
                                 .child(plan.to_uppercase()),
                         )
+                    })
+                    .when(is_expired, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(rgb(0x451a1a))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xfca5a5))
+                                .child("认证失效"),
+                        )
                     }),
             )
             .child(
@@ -914,32 +945,52 @@ impl MainView {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("cx-switch-{}", account.id)))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .bg(if is_active {
-                                rgb(0x1e3a2f)
-                            } else {
-                                rgb(ACCENT_BLUE)
-                            })
-                            .text_color(if is_active {
-                                rgb(0x86efac)
-                            } else {
-                                rgb(0xffffff)
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !is_active {
-                                    this.switch_codex(id_switch.clone(), cx);
-                                }
-                            }))
-                            .child(if is_active { "当前使用" } else { "切换" }),
-                    )
+                    .when(is_expired, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("cx-relogin-{}", account.id)))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(rgb(0x991b1b))
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.authorize_new_account(cx);
+                                }))
+                                .child("重新登录"),
+                        )
+                    })
+                    .when(!is_expired, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("cx-switch-{}", account.id)))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(if is_active {
+                                    rgb(0x1e3a2f)
+                                } else {
+                                    rgb(ACCENT_BLUE)
+                                })
+                                .text_color(if is_active {
+                                    rgb(0x86efac)
+                                } else {
+                                    rgb(0xffffff)
+                                })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !is_active {
+                                        this.switch_codex(id_switch.clone(), cx);
+                                    }
+                                }))
+                                .child(if is_active { "当前使用" } else { "切换" }),
+                        )
+                    })
                     .child(
                         div()
                             .id(SharedString::from(format!("cx-del-{}", account.id)))
@@ -959,7 +1010,24 @@ impl MainView {
 
         card = card.child(header);
 
-        if let Some(ref usage) = account.usage {
+        if is_expired {
+            let reason = account
+                .usage_error
+                .clone()
+                .unwrap_or_else(|| "认证已失效，请重新登录授权".to_string());
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(0x2d1a1a))
+                    .border_1()
+                    .border_color(rgb(0x5c2323))
+                    .text_xs()
+                    .text_color(rgb(0xfca5a5))
+                    .child(reason),
+            );
+        } else if let Some(ref usage) = account.usage {
             let mut bars = div().flex().flex_col().gap(px(8.0));
             if let Some(ref w5) = usage.five_hour {
                 bars = bars.child(Self::render_progress_bar(
@@ -974,6 +1042,14 @@ impl MainView {
                     w1.remaining_percent(),
                     format_reset_countdown(w1.reset_at),
                 ));
+            }
+            if let Some(ref err) = account.usage_error {
+                bars = bars.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0xfca5a5))
+                        .child(err.clone()),
+                );
             }
             card = card.child(bars);
         } else if let Some(ref err) = account.usage_error {

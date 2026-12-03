@@ -38,6 +38,8 @@ pub struct CodexAccount {
     pub auth_json: Value,
     pub usage: Option<CodexUsage>,
     pub usage_error: Option<String>,
+    #[serde(default)]
+    pub auth_expired: bool,
     pub updated_at: i64,
 }
 
