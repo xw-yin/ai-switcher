@@ -20,6 +20,10 @@ use crate::store::{save_store, write_private_atomically};
 
 const KEYCHAIN_SERVICE: &str = "gemini";
 const KEYCHAIN_DEFAULT_ACCOUNT: &str = "antigravity";
+const APP_STORAGE_USERNAME_KEYS: [&str; 2] = [
+    "agy.onboarding.lastLoginUsername",
+    "jetski.onboarding.lastLoginUsername",
+];
 const VSCDB_OAUTH_KEY: &str = "antigravityUnifiedStateSync.oauthToken";
 const VSCDB_USER_STATUS_KEY: &str = "antigravityUnifiedStateSync.userStatus";
 const VSCDB_MODEL_CREDITS_KEY: &str = "antigravityUnifiedStateSync.modelCredits";
@@ -73,7 +77,51 @@ fn read_keychain_secret(service: &str, account: &str) -> Option<String> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn decode_windows_credential_bytes(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    // Antigravity 在 Windows 凭据管理器中写入原始 UTF-8 字节（例如 JSON），优先按 UTF-8 解码
+    if !bytes.contains(&0) {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            if !s.trim().is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    // 兼容按 UTF-16LE 存储的凭据
+    if bytes.len() % 2 == 0 {
+        let u16s: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        if let Ok(s) = String::from_utf16(&u16s) {
+            let trimmed = s.trim_end_matches('\0');
+            if !trimmed.trim().is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn read_keychain_secret(service: &str, account: &str) -> Option<String> {
+    let target = format!("{service}:{account}");
+    if let Ok(entry) = keyring::Entry::new_with_target(&target, service, account) {
+        if let Ok(bytes) = entry.get_secret() {
+            if let Some(secret) = decode_windows_credential_bytes(&bytes) {
+                return Some(secret);
+            }
+        }
+    }
+    let entry = keyring::Entry::new(service, account).ok()?;
+    let bytes = entry.get_secret().ok()?;
+    decode_windows_credential_bytes(&bytes)
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn read_keychain_secret(service: &str, account: &str) -> Option<String> {
     let entry = keyring::Entry::new(service, account).ok()?;
     let secret = entry.get_password().ok()?;
@@ -106,7 +154,17 @@ fn write_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn write_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(), String> {
+    let target = format!("{service}:{account}");
+    let entry = keyring::Entry::new_with_target(&target, service, account)
+        .map_err(|e| format!("初始化系统凭据库失败: {e}"))?;
+    entry
+        .set_secret(secret.as_bytes())
+        .map_err(|e| format!("写入系统凭据库失败: {e}"))
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn write_keychain_secret(service: &str, account: &str, secret: &str) -> Result<(), String> {
     let entry =
         keyring::Entry::new(service, account).map_err(|e| format!("初始化系统凭据库失败: {e}"))?;
@@ -195,13 +253,23 @@ pub fn extract_email_from_vscdb_user_status(b64: &str) -> Option<String> {
     None
 }
 
+fn extract_app_storage_username(val: &Value) -> Option<String> {
+    for key in APP_STORAGE_USERNAME_KEYS {
+        if let Some(username) = val.get(key).and_then(Value::as_str) {
+            let trimmed = username.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn read_app_storage_username() -> Option<String> {
     let path = antigravity_support_dir().ok()?.join("app_storage.json");
     let raw = fs::read_to_string(path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    val.get("jetski.onboarding.lastLoginUsername")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    extract_app_storage_username(&val)
 }
 
 fn write_app_storage_username(email: &str) -> Result<(), String> {
@@ -214,9 +282,15 @@ fn write_app_storage_username(email: &str) -> Result<(), String> {
         serde_json::from_str(&raw).map_err(|e| format!("解析 app_storage.json 失败: {e}"))?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert(
-            "jetski.onboarding.lastLoginUsername".to_string(),
+            "agy.onboarding.lastLoginUsername".to_string(),
             Value::String(email.to_string()),
         );
+        if obj.contains_key("jetski.onboarding.lastLoginUsername") {
+            obj.insert(
+                "jetski.onboarding.lastLoginUsername".to_string(),
+                Value::String(email.to_string()),
+            );
+        }
     }
     let serialized = serde_json::to_string(&val).map_err(|e| format!("序列化失败: {e}"))?;
     write_private_atomically(&path, serialized.as_bytes())
@@ -790,7 +864,18 @@ fn delete_keychain_secret(service: &str, account: &str) {
         .output();
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn delete_keychain_secret(service: &str, account: &str) {
+    let target = format!("{service}:{account}");
+    if let Ok(entry) = keyring::Entry::new_with_target(&target, service, account) {
+        let _ = entry.delete_credential();
+    }
+    if let Ok(entry) = keyring::Entry::new(service, account) {
+        let _ = entry.delete_credential();
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn delete_keychain_secret(service: &str, account: &str) {
     if let Ok(entry) = keyring::Entry::new(service, account) {
         let _ = entry.delete_credential();
@@ -842,6 +927,18 @@ pub async fn login_new_account_and_save(store: &mut AccountStore) -> Result<Stri
             save_store(store)?;
             return Ok(email);
         }
+
+        if let Some(username) = read_app_storage_username() {
+            let changed = prev_email
+                .as_deref()
+                .map(|prev| !prev.eq_ignore_ascii_case(&username))
+                .unwrap_or(true);
+            if changed {
+                let email = capture_current_account(store, None)?;
+                save_store(store)?;
+                return Ok(email);
+            }
+        }
     }
 }
 
@@ -883,5 +980,44 @@ mod tests {
         assert!((status.usage.buckets[0].remaining_percent - 100.0).abs() < 0.01);
         assert_eq!(status.usage.buckets[1].label, "Gemini");
         assert!((status.usage.buckets[1].remaining_percent - 85.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn extracts_username_from_new_and_legacy_app_storage_keys() {
+        let new_val = json!({
+            "agy.onboarding.lastLoginUsername": "new@gmail.com",
+            "jetski.onboarding.lastLoginUsername": "old@gmail.com"
+        });
+        assert_eq!(
+            super::extract_app_storage_username(&new_val).as_deref(),
+            Some("new@gmail.com")
+        );
+
+        let legacy_val = json!({
+            "jetski.onboarding.lastLoginUsername": "legacy@gmail.com"
+        });
+        assert_eq!(
+            super::extract_app_storage_username(&legacy_val).as_deref(),
+            Some("legacy@gmail.com")
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn decodes_windows_credential_utf8_and_utf16le() {
+        let utf8_json = r#"{"token":"abc"}"#;
+        assert_eq!(
+            super::decode_windows_credential_bytes(utf8_json.as_bytes()).as_deref(),
+            Some(utf8_json)
+        );
+
+        let utf16_bytes: Vec<u8> = "secret123"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(
+            super::decode_windows_credential_bytes(&utf16_bytes).as_deref(),
+            Some("secret123")
+        );
     }
 }
