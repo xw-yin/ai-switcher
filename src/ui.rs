@@ -227,18 +227,29 @@ impl MainView {
             return;
         };
         self.update_busy = true;
-        self.update_message = "正在准备更新…".into();
+        self.update_message = if update.action_label() == "安装更新" {
+            "正在下载并安装更新…".into()
+        } else {
+            "正在准备更新…".into()
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = tokio_rt().spawn(update.open()).await;
             let _ = this.update(cx, |this, cx| {
                 this.update_busy = false;
+                let mut should_quit = false;
                 this.update_message = match result {
-                    Ok(Ok(message)) => message.into(),
+                    Ok(Ok(outcome)) => {
+                        should_quit = outcome.should_quit;
+                        outcome.message.into()
+                    }
                     Ok(Err(error)) => format!("更新失败：{error}"),
                     Err(error) => format!("更新失败：{error}"),
                 };
                 cx.notify();
+                if should_quit {
+                    cx.quit();
+                }
             });
         })
         .detach();
