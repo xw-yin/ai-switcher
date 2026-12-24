@@ -31,10 +31,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-latest]
+        os: [macos-15-intel, windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+      - name: Verify requested release source and version
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          test "$RELEASE_TAG" = "v$VERSION"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")"
       - name: Install Linux system dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
@@ -51,7 +63,7 @@ jobs:
     name: Package macOS (${{ matrix.arch_label }})
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: test
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
@@ -62,6 +74,8 @@ jobs:
             arch_label: x86_64
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -70,6 +84,8 @@ jobs:
         run: |
           chmod +x scripts/bundle-macos.sh
           ./scripts/bundle-macos.sh --target "${{ matrix.target }}" --arch-label "${{ matrix.arch_label }}" --package
+          git diff --exit-code -- Cargo.lock Cargo.toml
+          lipo -verify_arch "${{ matrix.arch_label }}" "target/${{ matrix.target }}/release/ai-switcher"
           mkdir -p upload
           cp target/dist/*.dmg upload/
           cp target/dist/*.zip upload/
@@ -87,6 +103,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - name: Build Windows portable zip and NSIS installer
@@ -126,6 +144,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
       - name: Install Linux system dependencies
         run: |
           sudo apt-get update
@@ -155,9 +175,11 @@ jobs:
     name: Assemble Universal & Publish Release
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     needs: [package-macos, package-windows, package-linux]
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -171,6 +193,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${RELEASE_TAG#v}"
+          SOURCE_VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          test "$RELEASE_TAG" = "v$SOURCE_VERSION"
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{}")"
           mkdir -p release-assets
 
           cp artifacts/macos-arm64/*.dmg release-assets/
@@ -188,6 +213,7 @@ jobs:
             artifacts/macos-arm64/ai-switcher \
             artifacts/macos-x86_64/ai-switcher \
             -output "$UNIVERSAL_APP/Contents/MacOS/ai-switcher"
+          lipo -verify_arch arm64 x86_64 "$UNIVERSAL_APP/Contents/MacOS/ai-switcher"
           chmod +x "$UNIVERSAL_APP/Contents/MacOS/ai-switcher"
           cp assets/AppIcon.icns "$UNIVERSAL_APP/Contents/Resources/AppIcon.icns"
 
@@ -265,3 +291,4 @@ jobs:
             release-assets/*.tar.gz
             release-assets/SHA256SUMS.txt
             release-assets/ai-switcher.rb
+
