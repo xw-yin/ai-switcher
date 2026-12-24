@@ -127,12 +127,7 @@ pub fn format_tray_title(store: &AccountStore) -> String {
         .or_else(|| store.codex_accounts.first())
         .and_then(|a| a.usage.as_ref())
         .and_then(|u| {
-            let vals: Vec<f64> = [u.five_hour.as_ref(), u.one_week.as_ref()]
-                .into_iter()
-                .flatten()
-                .map(|w| w.remaining_percent())
-                .collect();
-            vals.into_iter().reduce(f64::min)
+            u.windows().map(|w| w.remaining_percent()).reduce(f64::min)
         })
         .map(|pct| format!("CX {:.0}%", pct));
 
@@ -140,7 +135,6 @@ pub fn format_tray_title(store: &AccountStore) -> String {
         .active_antigravity_id
         .as_deref()
         .and_then(|id| store.antigravity_accounts.iter().find(|a| a.id == id))
-        .or_else(|| store.antigravity_accounts.first())
         .and_then(|a| a.usage.as_ref())
         .and_then(|u| {
             u.buckets

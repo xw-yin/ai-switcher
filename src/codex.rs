@@ -83,18 +83,18 @@ pub fn parse_auth_json(auth_json: &Value) -> Result<ParsedCodexAuth, String> {
         .and_then(Value::as_str)
         .and_then(decode_jwt_payload);
 
-    let account_id = tokens
-        .get("account_id")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| {
-            access_claims
-                .as_ref()
-                .and_then(|c| c.get("https://api.openai.com/auth"))
-                .and_then(|a| a.get("chatgpt_account_id"))
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        })
+    let auth_claim = |claims: &Option<Value>, key: &str| {
+        claims.as_ref()
+            .and_then(|c| c.get("https://api.openai.com/auth"))
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+    };
+    let account_id = auth_claim(&access_claims, "chatgpt_account_id")
+        .or_else(|| auth_claim(&id_claims, "chatgpt_account_id"))
+        .or_else(|| tokens.get("account_id").and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty()).map(str::to_string))
         .ok_or_else(|| "无法解析 Codex account_id".to_string())?;
 
     let email = id_claims
@@ -111,12 +111,8 @@ pub fn parse_auth_json(auth_json: &Value) -> Result<ParsedCodexAuth, String> {
                 .map(str::to_string)
         });
 
-    let plan_type = access_claims
-        .as_ref()
-        .and_then(|c| c.get("https://api.openai.com/auth"))
-        .and_then(|a| a.get("chatgpt_plan_type"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
+    let plan_type = auth_claim(&access_claims, "chatgpt_plan_type")
+        .or_else(|| auth_claim(&id_claims, "chatgpt_plan_type"));
 
     let exp = access_claims
         .as_ref()
@@ -221,8 +217,7 @@ fn is_auth_invalid_status(status: reqwest::StatusCode, body: &str) -> bool {
             || lower.contains("token_expired")
             || lower.contains("invalid_token")
             || lower.contains("account_deactivated")
-            || lower.contains("deactivated")
-            || lower.contains("unauthorized");
+            || lower.contains("deactivated");
     }
     false
 }
@@ -267,7 +262,7 @@ async fn refresh_auth(
         let body = resp.text().await.unwrap_or_default();
         let msg = format!(
             "刷新令牌失败 HTTP {status}: {}",
-            &body[..body.len().min(120)]
+            body.chars().take(120).collect::<String>()
         );
         if status == reqwest::StatusCode::BAD_REQUEST
             || status == reqwest::StatusCode::UNAUTHORIZED
@@ -317,21 +312,26 @@ struct RateLimitDetails {
 
 #[derive(Debug, Deserialize)]
 struct UsageWindowRaw {
-    used_percent: f64,
-    limit_window_seconds: i64,
-    reset_at: i64,
+    used_percent: Option<f64>,
+    limit_window_seconds: Option<i64>,
+    reset_at: Option<i64>,
+    reset_after_seconds: Option<i64>,
 }
 
 pub async fn fetch_usage(
     client: &Client,
-    auth_json: &Value,
-) -> Result<(CodexUsage, Option<Value>), FetchUsageError> {
-    let (mut active_auth, mut changed) = refresh_auth(client, auth_json, false).await?;
+    auth_json: &mut Value,
+) -> Result<CodexUsage, FetchUsageError> {
+    let (active_auth, mut changed) = refresh_auth(client, auth_json, false).await?;
+    if changed {
+        *auth_json = active_auth;
+    }
 
     for attempt in 0..2 {
-        let parsed = parse_auth_json(&active_auth).map_err(FetchUsageError::AuthExpired)?;
+        let parsed = parse_auth_json(auth_json).map_err(FetchUsageError::AuthExpired)?;
         let mut last_err = String::new();
-        let mut saw_unauthorized = false;
+        let mut unauthorized_count = 0;
+        let mut explicit_auth_error = None;
 
         for url in USAGE_URLS {
             let res = client
@@ -348,40 +348,17 @@ pub async fn fetch_usage(
                         .await
                         .map_err(|e| FetchUsageError::Transient(format!("解析用量响应失败: {e}")))?;
 
-                    let mut windows = Vec::new();
-                    if let Some(rl) = data.rate_limit {
-                        if let Some(w) = rl.primary_window {
-                            windows.push(w);
-                        }
-                        if let Some(w) = rl.secondary_window {
-                            windows.push(w);
-                        }
-                    }
-
-                    let five_hour = pick_nearest_window(&windows, 18000);
-                    let one_week = pick_nearest_window(&windows, 604800);
-
-                    let usage = CodexUsage {
-                        fetched_at: now_unix_seconds(),
-                        plan_type: data.plan_type.or(parsed.plan_type),
-                        five_hour,
-                        one_week,
-                    };
-                    return Ok((usage, changed.then_some(active_auth)));
+                    let usage = usage_from_response(data, parsed.plan_type, now_unix_seconds());
+                    return Ok(usage);
                 }
                 Ok(resp) => {
                     let status = resp.status();
                     let body = resp.text().await.unwrap_or_default();
-                    let detail = format!("HTTP {status}: {}", &body[..body.len().min(100)]);
-                    if is_auth_invalid_status(status, &body) {
-                        if status == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 && !changed {
-                            saw_unauthorized = true;
-                            last_err = detail;
-                            break;
-                        }
-                        return Err(FetchUsageError::AuthExpired(format!(
-                            "认证已失效: {detail}"
-                        )));
+                    let detail = format!("HTTP {status}: {}", body.chars().take(100).collect::<String>());
+                    if status == reqwest::StatusCode::UNAUTHORIZED {
+                        unauthorized_count += 1;
+                    } else if is_auth_invalid_status(status, &body) {
+                        explicit_auth_error = Some(detail.clone());
                     }
                     last_err = detail;
                 }
@@ -391,11 +368,23 @@ pub async fn fetch_usage(
             }
         }
 
-        if saw_unauthorized {
-            let (refreshed, _) = refresh_auth(client, &active_auth, true).await?;
-            active_auth = refreshed;
-            changed = true;
-            continue;
+        if let Some(detail) = explicit_auth_error {
+            return Err(FetchUsageError::AuthExpired(format!("认证已失效: {detail}")));
+        }
+        // Try all supported endpoints first. One endpoint rejecting a free
+        // account does not establish that its login is invalid.
+        if unauthorized_count == USAGE_URLS.len() {
+            if attempt == 0 && !changed {
+                let (refreshed, did_refresh) = refresh_auth(client, auth_json, true).await?;
+                if did_refresh {
+                    *auth_json = refreshed;
+                    changed = true;
+                    continue;
+                }
+            }
+            // Even two quota 401s on a newly refreshed token are not proof
+            // of an expired account when service entitlement is restricted.
+            return Err(FetchUsageError::Transient("额度接口未接受当前账号授权，登录状态未确认".into()));
         }
 
         return Err(FetchUsageError::Transient(format!(
@@ -408,16 +397,40 @@ pub async fn fetch_usage(
     ))
 }
 
-fn pick_nearest_window(windows: &[UsageWindowRaw], target_secs: i64) -> Option<CodexQuotaWindow> {
-    windows
-        .iter()
-        .min_by_key(|w| (w.limit_window_seconds - target_secs).abs())
-        .filter(|w| (w.limit_window_seconds - target_secs).abs() < target_secs / 2)
-        .map(|w| CodexQuotaWindow {
-            used_percent: w.used_percent,
-            window_seconds: w.limit_window_seconds,
-            reset_at: w.reset_at,
-        })
+fn usage_from_response(data: UsageApiResponse, plan_hint: Option<String>, now: i64) -> CodexUsage {
+    let mut usage = CodexUsage {
+        fetched_at: now,
+        plan_type: data.plan_type.or(plan_hint),
+        five_hour: None,
+        one_week: None,
+        other_windows: Vec::new(),
+    };
+    if let Some(limits) = data.rate_limit {
+        for raw in [limits.primary_window, limits.secondary_window].into_iter().flatten() {
+            let (Some(used_percent), Some(window_seconds)) =
+                (raw.used_percent, raw.limit_window_seconds) else { continue };
+            if !used_percent.is_finite() || window_seconds <= 0 {
+                continue;
+            }
+            let window = CodexQuotaWindow {
+                used_percent: used_percent.clamp(0.0, 100.0),
+                window_seconds,
+                reset_at: raw.reset_at.filter(|&t| t > 0).or_else(|| {
+                    raw.reset_after_seconds.filter(|&seconds| seconds >= 0)
+                        .and_then(|seconds| now.checked_add(seconds))
+                }),
+            };
+            // The primary/secondary position is not a duration. Free accounts may
+            // have only a weekly or monthly window; never invent a 5h bucket.
+            match window_seconds {
+                18000 => usage.five_hour = Some(window),
+                604800 => usage.one_week = Some(window),
+                _ => usage.other_windows.push(window),
+            }
+        }
+    }
+    usage.other_windows.sort_by_key(|w| w.window_seconds);
+    usage
 }
 
 pub fn switch_account(store: &mut AccountStore, target_id: &str) -> Result<String, String> {
@@ -623,7 +636,7 @@ async fn exchange_code_for_auth(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("换取令牌失败 HTTP {status}: {}", &body[..body.len().min(120)]));
+        return Err(format!("换取令牌失败 HTTP {status}: {}", body.chars().take(120).collect::<String>()));
     }
 
     let token_resp: RefreshTokenResponse = resp
@@ -696,6 +709,57 @@ mod tests {
     }
 
     #[test]
+    fn free_account_id_and_plan_can_come_from_id_token() {
+        let auth = json!({"tokens": {
+            "access_token": fake_jwt(json!({"exp": 1999999999})),
+            "id_token": fake_jwt(json!({"email": "free@example.com", "https://api.openai.com/auth": {
+                "chatgpt_account_id": "free-account", "chatgpt_plan_type": "free"
+            }}))
+        }});
+        let parsed = parse_auth_json(&auth).unwrap();
+        assert_eq!(parsed.account_id, "free-account");
+        assert_eq!(parsed.plan_type.as_deref(), Some("free"));
+    }
+
+    #[test]
+    fn free_monthly_and_weekly_windows_are_not_assumed_to_be_five_hour() {
+        use super::{usage_from_response, UsageApiResponse};
+        for seconds in [604800, 2592000] {
+            let data: UsageApiResponse = serde_json::from_value(json!({
+                "plan_type": "free",
+                "rate_limit": {"primary_window": {
+                    "used_percent": 15, "limit_window_seconds": seconds, "reset_after_seconds": 120
+                }, "secondary_window": null}
+            })).unwrap();
+            let usage = usage_from_response(data, None, 1_000);
+            assert_eq!(usage.plan_type.as_deref(), Some("free"));
+            assert!(usage.five_hour.is_none());
+            let windows: Vec<_> = usage.windows().collect();
+            assert_eq!(windows.len(), 1);
+            assert_eq!(windows[0].window_seconds, seconds);
+            assert_eq!(windows[0].reset_at, Some(1120));
+            assert_eq!(windows[0].remaining_percent(), 85.0);
+        }
+    }
+
+    #[test]
+    fn paid_windows_and_missing_free_data_are_handled() {
+        use super::{usage_from_response, UsageApiResponse};
+        let data: UsageApiResponse = serde_json::from_value(json!({
+            "plan_type": "plus", "rate_limit": {
+                "primary_window": {"used_percent": 5, "limit_window_seconds": 18000, "reset_at": 5000},
+                "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800}
+            }
+        })).unwrap();
+        let usage = usage_from_response(data, None, 1000);
+        assert!(usage.five_hour.is_some());
+        assert!(usage.one_week.is_some());
+        assert_eq!(usage.one_week.as_ref().unwrap().reset_at, None);
+        let data: UsageApiResponse = serde_json::from_value(json!({"plan_type":"free","rate_limit":null})).unwrap();
+        assert_eq!(usage_from_response(data, None, 1000).windows().count(), 0);
+    }
+
+    #[test]
     fn detects_auth_invalid_responses() {
         use super::is_auth_invalid_status;
         use reqwest::StatusCode;
@@ -709,6 +773,7 @@ mod tests {
             StatusCode::FORBIDDEN,
             r#"{"error":{"code":"account_deactivated"}}"#
         ));
+        assert!(!is_auth_invalid_status(StatusCode::FORBIDDEN, "unauthorized for this plan"));
         assert!(!is_auth_invalid_status(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limited"

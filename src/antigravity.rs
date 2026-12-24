@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::models::{
     now_unix_seconds, AccountStore, AntigravityAccount, AntigravityIdeAccount,
-    AntigravityQuotaBucket, AntigravityUsage,
+    AntigravityQuotaBucket, AntigravityUsage, LoginStatus,
 };
 use crate::process;
 use crate::store::{save_store, write_private_atomically};
@@ -178,7 +178,7 @@ fn read_vscdb_key(key: &str) -> Option<String> {
     if !path.is_file() {
         return None;
     }
-    let conn = Connection::open(&path).ok()?;
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     conn.query_row(
         "SELECT value FROM ItemTable WHERE key = ?1",
         [key],
@@ -223,34 +223,22 @@ fn extract_email_from_bytes(bytes: &[u8]) -> Option<String> {
 }
 
 pub fn extract_email_from_vscdb_user_status(b64: &str) -> Option<String> {
-    let outer = STANDARD.decode(b64.trim()).ok()?;
+    fn decode_segment(value: &str) -> Option<Vec<u8>> {
+        let value = value.trim();
+        let padded = format!("{value}{}", "=".repeat((4 - value.len() % 4) % 4));
+        STANDARD.decode(&padded).or_else(|_| URL_SAFE.decode(&padded)).ok()
+    }
+    let outer = decode_segment(b64)?;
     if let Some(email) = extract_email_from_bytes(&outer) {
         return Some(email);
     }
-    let mut start = None;
-    for (i, &b) in outer.iter().enumerate() {
-        let is_b64 = b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-');
-        if is_b64 && start.is_none() {
-            start = Some(i);
-        } else if !is_b64 {
-            if let Some(s) = start.take() {
-                if i - s >= 20 {
-                    if let Ok(seg) = std::str::from_utf8(&outer[s..i]) {
-                        let padded = format!("{seg}{}", "=".repeat((4 - seg.len() % 4) % 4));
-                        if let Ok(inner) = STANDARD
-                            .decode(&padded)
-                            .or_else(|_| URL_SAFE.decode(&padded))
-                        {
-                            if let Some(email) = extract_email_from_bytes(&inner) {
-                                return Some(email);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    // split also visits a segment at EOF; the previous loop only examined
+    // segments followed by a non-base64 byte.
+    outer.split(|b| !(b.is_ascii_alphanumeric() || matches!(*b, b'+' | b'/' | b'=' | b'_' | b'-')))
+        .filter(|segment| segment.len() >= 20)
+        .filter_map(|segment| std::str::from_utf8(segment).ok())
+        .filter_map(decode_segment)
+        .find_map(|inner| extract_email_from_bytes(&inner))
 }
 
 fn extract_app_storage_username(val: &Value) -> Option<String> {
@@ -296,16 +284,50 @@ fn write_app_storage_username(email: &str) -> Result<(), String> {
     write_private_atomically(&path, serialized.as_bytes())
 }
 
+#[derive(Debug)]
+pub enum LiveStatusError {
+    LoggedOut,
+    Unavailable(String),
+}
+
+impl From<String> for LiveStatusError {
+    fn from(message: String) -> Self {
+        Self::Unavailable(message)
+    }
+}
+
 pub struct LiveAntigravityStatus {
     pub email: String,
     pub plan_name: Option<String>,
     pub usage: AntigravityUsage,
 }
 
+fn find_csrf_token<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--csrf_token" || arg == "--csrf-token" {
+            return args.next().filter(|token| !token.is_empty() && !token.starts_with("--"))
+                .map(str::to_string);
+        }
+        if let Some(token) = arg.strip_prefix("--csrf_token=").or_else(|| arg.strip_prefix("--csrf-token=")) {
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_target_server(command: &str, for_ide: bool) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let is_ide = lower.contains("antigravity ide") || lower.contains("antigravity-ide");
+    lower.contains("antigravity") && lower.contains("language_server") && is_ide == for_ide
+}
+
 #[cfg(unix)]
 fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String> {
     let ps_out = Command::new("ps")
-        .args(["-eo", "pid,args"])
+        .args(["-ww", "-eo", "pid,args"])
         .output()
         .map_err(|e| format!("执行 ps 失败: {e}"))?;
     let ps_text = String::from_utf8_lossy(&ps_out.stdout);
@@ -314,22 +336,15 @@ fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String>
     let mut csrf_token: Option<String> = None;
 
     for line in ps_text.lines() {
-        if !line.contains("language_server") || !line.contains("--csrf_token") {
-            continue;
-        }
-        let is_ide_proc = line.contains("Antigravity IDE") || line.contains("antigravity-ide");
-        if for_ide != is_ide_proc {
+        if !is_target_server(line, for_ide) {
             continue;
         }
         let mut parts = line.split_whitespace();
         let Some(pid) = parts.next() else { continue };
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if let Some(pos) = tokens.iter().position(|t| *t == "--csrf_token") {
-            if let Some(tok) = tokens.get(pos + 1) {
-                target_pid = Some(pid.to_string());
-                csrf_token = Some((*tok).to_string());
-                break;
-            }
+        if let Some(token) = find_csrf_token(parts) {
+            target_pid = Some(pid.to_string());
+            csrf_token = Some(token);
+            break;
         }
     }
 
@@ -349,8 +364,9 @@ fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String>
 
     let mut ports = Vec::new();
     for line in lsof_text.lines() {
-        if let Some(idx) = line.find("127.0.0.1:") {
-            let rest = &line[idx + "127.0.0.1:".len()..];
+        if let Some(rest) = ["127.0.0.1:", "0.0.0.0:", "*:"]
+            .into_iter().find_map(|prefix| line.find(prefix).map(|idx| &line[idx + prefix.len()..]))
+        {
             let port_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
             if let Ok(port) = port_str.parse::<u16>() {
                 if !ports.contains(&port) {
@@ -374,22 +390,15 @@ fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String>
     let mut csrf_token: Option<String> = None;
 
     for (pid, proc) in system.processes() {
-        let name = proc.name().to_ascii_lowercase();
-        if !name.contains("language_server") {
-            continue;
-        }
         let cmd = proc.cmd();
         let joined = cmd.join(" ");
-        let is_ide_proc = joined.contains("Antigravity IDE") || joined.contains("antigravity-ide");
-        if for_ide != is_ide_proc {
+        if !is_target_server(&joined, for_ide) {
             continue;
         }
-        if let Some(pos) = cmd.iter().position(|t| t == "--csrf_token") {
-            if let Some(tok) = cmd.get(pos + 1) {
-                target_pid = Some(pid.as_u32());
-                csrf_token = Some(tok.clone());
-                break;
-            }
+        if let Some(token) = find_csrf_token(cmd.iter().map(String::as_str)) {
+            target_pid = Some(pid.as_u32());
+            csrf_token = Some(token);
+            break;
         }
     }
 
@@ -411,7 +420,7 @@ fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String>
     for line in text.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 5 && cols[3].eq_ignore_ascii_case("LISTENING") && cols[4] == pid_str {
-            if let Some(rest) = cols[1].strip_prefix("127.0.0.1:") {
+            if let Some(rest) = cols[1].strip_prefix("127.0.0.1:").or_else(|| cols[1].strip_prefix("0.0.0.0:")) {
                 if let Ok(port) = rest.parse::<u16>() {
                     if !ports.contains(&port) {
                         ports.push(port);
@@ -441,7 +450,7 @@ fn classify_model_family(label: &str) -> &'static str {
     }
 }
 
-async fn fetch_live_status_for(for_ide: bool) -> Result<LiveAntigravityStatus, String> {
+async fn fetch_live_status_for(for_ide: bool) -> Result<LiveAntigravityStatus, LiveStatusError> {
     let (csrf, ports) = discover_language_server(for_ide)?;
     let client = Client::builder()
         .danger_accept_invalid_certs(true)
@@ -473,11 +482,14 @@ async fn fetch_live_status_for(for_ide: bool) -> Result<LiveAntigravityStatus, S
 
             match res {
                 Ok(resp) if resp.status().is_success() => {
-                    let payload: Value = resp
-                        .json()
-                        .await
-                        .map_err(|e| format!("解析 GetUserStatus 失败: {e}"))?;
-                    return parse_user_status_payload(&payload);
+                    match resp.json::<Value>().await {
+                        Ok(payload) => match parse_user_status_payload(&payload) {
+                            Ok(status) => return Ok(status),
+                            Err(LiveStatusError::LoggedOut) => return Err(LiveStatusError::LoggedOut),
+                            Err(LiveStatusError::Unavailable(e)) => last_err = e,
+                        },
+                        Err(e) => last_err = format!("解析 GetUserStatus 失败: {e}"),
+                    }
                 }
                 Ok(resp) => {
                     last_err = format!("HTTP {}", resp.status());
@@ -489,18 +501,25 @@ async fn fetch_live_status_for(for_ide: bool) -> Result<LiveAntigravityStatus, S
         }
     }
 
-    Err(format!("读取 Antigravity 状态失败: {last_err}"))
+    Err(LiveStatusError::Unavailable(format!("读取 Antigravity 状态失败: {last_err}")))
 }
 
-pub async fn fetch_live_status() -> Result<LiveAntigravityStatus, String> {
+pub async fn fetch_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
     fetch_live_status_for(false).await
 }
 
-pub async fn fetch_ide_live_status() -> Result<LiveAntigravityStatus, String> {
+pub async fn fetch_ide_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
     fetch_live_status_for(true).await
 }
 
-fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, String> {
+fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, LiveStatusError> {
+    // A successful RPC explicitly reporting logout is stronger evidence than
+    // a stale last-login username or a credential remaining on disk.
+    if payload.get("isLoggedIn").and_then(Value::as_bool) == Some(false)
+        || payload.get("userStatus").and_then(|status| status.get("isLoggedIn")).and_then(Value::as_bool) == Some(false)
+    {
+        return Err(LiveStatusError::LoggedOut);
+    }
     let us = payload
         .get("userStatus")
         .ok_or_else(|| "响应缺少 userStatus".to_string())?;
@@ -508,9 +527,10 @@ fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, S
     let email = us
         .get("email")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|email| email.contains('@') && !email.is_empty())
         .map(str::to_string)
-        .or_else(read_app_storage_username)
-        .ok_or_else(|| "无法读取 Antigravity 账号邮箱".to_string())?;
+        .ok_or_else(|| "实时响应未提供 Antigravity 登录邮箱".to_string())?;
 
     let plan_name = us
         .get("planStatus")
@@ -574,6 +594,76 @@ fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, S
     })
 }
 
+// A quota request is not a prerequisite for detecting a local login. Conversely,
+// a remembered username without credentials must not be presented as a verified login.
+pub async fn sync_login_status(store: &mut AccountStore) {
+    let (live, ide_live) = tokio::join!(fetch_live_status(), fetch_ide_live_status());
+
+    store.antigravity_login = match live {
+        Ok(status) => {
+            let email = status.email.clone();
+            let usage = status.usage.clone();
+            if capture_current_account(store, Some(status)).is_ok() {
+                LoginStatus::Live(email)
+            } else {
+                store.active_antigravity_id = None;
+                if let Some(account) = store.antigravity_accounts.iter_mut()
+                    .find(|a| a.email.eq_ignore_ascii_case(&email))
+                {
+                    account.plan_name = usage.plan_name.clone().or(account.plan_name.take());
+                    account.usage = Some(usage);
+                    account.usage_error = None;
+                    store.active_antigravity_id = Some(account.id.clone());
+                }
+                LoginStatus::LiveWithoutBackup(email)
+            }
+        }
+        Err(LiveStatusError::LoggedOut) => {
+            store.active_antigravity_id = None;
+            LoginStatus::LoggedOut
+        }
+        Err(LiveStatusError::Unavailable(_)) => match capture_current_account(store, None) {
+            Ok(email) => LoginStatus::Local(email),
+            Err(_) => {
+                store.active_antigravity_id = None;
+                LoginStatus::NotDetected
+            }
+        }
+    };
+
+    store.antigravity_ide_login = match ide_live {
+        Ok(status) => {
+            let email = status.email.clone();
+            let usage = status.usage.clone();
+            if capture_current_ide_account(store, Some(status)).is_ok() {
+                LoginStatus::Live(email)
+            } else {
+                store.active_antigravity_ide_id = None;
+                if let Some(account) = store.antigravity_ide_accounts.iter_mut()
+                    .find(|a| a.email.eq_ignore_ascii_case(&email))
+                {
+                    account.plan_name = usage.plan_name.clone().or(account.plan_name.take());
+                    account.usage = Some(usage);
+                    account.usage_error = None;
+                    store.active_antigravity_ide_id = Some(account.id.clone());
+                }
+                LoginStatus::LiveWithoutBackup(email)
+            }
+        }
+        Err(LiveStatusError::LoggedOut) => {
+            store.active_antigravity_ide_id = None;
+            LoginStatus::LoggedOut
+        }
+        Err(LiveStatusError::Unavailable(_)) => match capture_current_ide_account(store, None) {
+            Ok(email) => LoginStatus::Local(email),
+            Err(_) => {
+                store.active_antigravity_ide_id = None;
+                LoginStatus::NotDetected
+            }
+        }
+    };
+}
+
 pub fn capture_current_account(
     store: &mut AccountStore,
     live: Option<LiveAntigravityStatus>,
@@ -583,6 +673,12 @@ pub fn capture_current_account(
         .map(|l| l.email.clone())
         .or_else(read_app_storage_username)
         .ok_or_else(|| "无法识别当前 Antigravity 登录账号（请先打开 Antigravity）".to_string())?;
+
+    if let Some(local_email) = read_app_storage_username() {
+        if !local_email.eq_ignore_ascii_case(&email) {
+            return Err("实时登录账号与本地凭据账号不一致，暂不备份".to_string());
+        }
+    }
 
     let keychain_secret = read_keychain_secret(KEYCHAIN_SERVICE, KEYCHAIN_DEFAULT_ACCOUNT);
     let scoped_account = read_credential_user_scope().map(|s| format!("antigravity-{s}"));
@@ -711,6 +807,11 @@ pub fn capture_current_ide_account(
         })
         .ok_or_else(|| "无法从 Antigravity IDE 解析当前登录邮箱".to_string())?;
 
+    if let Some(local_email) = user_status.as_deref().and_then(extract_email_from_vscdb_user_status) {
+        if !local_email.eq_ignore_ascii_case(&email) {
+            return Err("实时 IDE 登录账号与本地凭据账号不一致，暂不备份".to_string());
+        }
+    }
     let plan_name = live.as_ref().and_then(|l| l.plan_name.clone());
     let usage = live.map(|l| l.usage);
 
@@ -922,10 +1023,16 @@ pub async fn login_new_account_and_save(store: &mut AccountStore) -> Result<Stri
             continue;
         }
 
-        if let Ok(live) = fetch_live_status().await {
-            let email = capture_current_account(store, Some(live))?;
-            save_store(store)?;
-            return Ok(email);
+        match fetch_live_status().await {
+            Ok(live) => {
+                if let Ok(email) = capture_current_account(store, Some(live)) {
+                    save_store(store)?;
+                    return Ok(email);
+                }
+                continue;
+            }
+            Err(LiveStatusError::LoggedOut) => continue,
+            Err(LiveStatusError::Unavailable(_)) => {}
         }
 
         if let Some(username) = read_app_storage_username() {
@@ -980,6 +1087,36 @@ mod tests {
         assert!((status.usage.buckets[0].remaining_percent - 100.0).abs() < 0.01);
         assert_eq!(status.usage.buckets[1].label, "Gemini");
         assert!((status.usage.buckets[1].remaining_percent - 85.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn login_detection_accepts_free_account_without_quota() {
+        let status = parse_user_status_payload(&json!({
+            "userStatus": {"email":"free@example.com", "planStatus":{"planInfo":{"planName":"Free"}}}
+        })).expect("logged in without quotas");
+        assert_eq!(status.email, "free@example.com");
+        assert_eq!(status.plan_name.as_deref(), Some("Free"));
+        assert!(status.usage.buckets.is_empty());
+        assert!(matches!(parse_user_status_payload(&json!({"isLoggedIn":false})), Err(super::LiveStatusError::LoggedOut)));
+        assert!(matches!(parse_user_status_payload(&json!({"userStatus":{}})), Err(super::LiveStatusError::Unavailable(_))));
+    }
+
+    #[test]
+    fn extracts_nested_ide_login_email_at_end_of_status() {
+        use base64::Engine;
+        let nested = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("tester@example.com");
+        let outer = base64::engine::general_purpose::STANDARD.encode(format!("\u{1}{nested}"));
+        assert_eq!(super::extract_email_from_vscdb_user_status(&outer).as_deref(), Some("tester@example.com"));
+    }
+
+    #[test]
+    fn recognizes_csrf_flag_forms_and_correct_app() {
+        assert_eq!(super::find_csrf_token(["--csrf_token", "abc"]).as_deref(), Some("abc"));
+        assert_eq!(super::find_csrf_token(["--csrf_token=abc"]).as_deref(), Some("abc"));
+        assert_eq!(super::find_csrf_token(["--csrf-token", "--other"]), None);
+        assert!(super::is_target_server("/Applications/Antigravity IDE.app/language_server --csrf_token=a", true));
+        assert!(super::is_target_server("/Applications/Antigravity.app/language_server --csrf-token abc", false));
+        assert!(!super::is_target_server("/other/language_server --csrf_token abc", false));
     }
 
     #[test]

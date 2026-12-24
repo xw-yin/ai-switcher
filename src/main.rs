@@ -4,13 +4,14 @@ mod antigravity;
 mod codex;
 mod models;
 mod process;
+mod refresh;
 mod store;
 mod tray;
 mod ui;
 mod update;
 
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::*;
 
@@ -20,6 +21,8 @@ use crate::ui::MainView;
 pub struct AppGlobal {
     pub tray: Option<Rc<TrayController>>,
     pub main_view: Option<WeakEntity<MainView>>,
+    pub refresh: refresh::RefreshSchedule,
+    pub refresh_running: bool,
 }
 
 impl Global for AppGlobal {}
@@ -159,6 +162,31 @@ fn show_or_open_main_window(cx: &mut App) {
     }
 }
 
+// All refresh entry points share one in-flight guard and one scheduling deadline.
+pub fn begin_refresh(cx: &mut App) -> bool {
+    let global = cx.global_mut::<AppGlobal>();
+    if global.refresh_running {
+        return false;
+    }
+    global.refresh_running = true;
+    global.refresh.restart(Instant::now());
+    true
+}
+
+pub fn finish_refresh(cx: &mut App, store: Option<models::AccountStore>) {
+    let (view, tray) = {
+        let global = cx.global_mut::<AppGlobal>();
+        global.refresh_running = false;
+        global.refresh.restart(Instant::now());
+        (global.main_view.as_ref().and_then(|weak| weak.upgrade()), global.tray.clone())
+    };
+    if let Some(view) = view {
+        view.update(cx, |this, cx| this.finish_refresh(store, cx));
+    } else if let (Some(store), Some(tray)) = (store, tray) {
+        tray.update_from_store(&store);
+    }
+}
+
 fn trigger_refresh(cx: &mut App) {
     let maybe_view = cx
         .try_global::<AppGlobal>()
@@ -171,18 +199,16 @@ fn trigger_refresh(cx: &mut App) {
         return;
     }
 
-    // 窗口关闭处于纯后台模式时，直接无头刷新额度并更新菜单栏标题
-    let tray = cx.try_global::<AppGlobal>().and_then(|g| g.tray.clone());
+    // 窗口关闭时也使用同一互斥和刷新设置。
+    if !begin_refresh(cx) {
+        return;
+    }
     cx.spawn(async move |cx| {
         let updated = cx
             .background_executor()
             .spawn(async move { ui::refresh_store_quotas_blocking() })
             .await;
-        if let Some(store) = updated {
-            if let Some(tray) = tray {
-                tray.update_from_store(&store);
-            }
-        }
+        let _ = cx.update(|cx| finish_refresh(cx, updated));
     })
     .detach();
 }
@@ -197,9 +223,14 @@ fn main() {
             cx.set_global(AppGlobal {
                 tray: tray.clone(),
                 main_view: None,
+                refresh: refresh::RefreshSchedule::new(refresh::RefreshSettings::load(), Instant::now()),
+                refresh_running: false,
             });
 
             open_main_window(cx);
+            if cx.global::<AppGlobal>().refresh.settings.enabled {
+                trigger_refresh(cx);
+            }
 
             // App 级托盘事件循环：即使主窗口关闭也持续响应左键/右键菜单
             cx.spawn(async move |cx| loop {
@@ -227,13 +258,16 @@ fn main() {
             })
             .detach();
 
-            // App 级 60s 定时额度轮询（窗口关闭时仍保持菜单栏实时刷新）
+            // App 级定时器：间隔和暂停状态与主窗口共享，关闭窗口仍然生效。
             cx.spawn(async move |cx| loop {
                 cx.background_executor()
-                    .timer(Duration::from_secs(60))
+                    .timer(Duration::from_secs(1))
                     .await;
                 let res = cx.update(|cx| {
-                    trigger_refresh(cx);
+                    let due = cx.global_mut::<AppGlobal>().refresh.take_due(Instant::now());
+                    if due {
+                        trigger_refresh(cx);
+                    }
                 });
                 if res.is_err() {
                     break;

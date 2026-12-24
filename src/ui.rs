@@ -8,7 +8,7 @@ use gpui::*;
 use crate::antigravity;
 use crate::codex;
 use crate::models::{
-    format_reset_countdown, format_rfc3339_countdown, AccountStore, AntigravityAccount,
+    format_rfc3339_countdown, AccountStore, AntigravityAccount,
     AntigravityIdeAccount, CodexAccount, Platform,
 };
 use crate::store::{
@@ -16,6 +16,7 @@ use crate::store::{
     save_store, ImportSummary,
 };
 use crate::tray::TrayController;
+use crate::{AppGlobal, refresh::RefreshSettings};
 use crate::update::{self, AvailableUpdate};
 
 fn tokio_rt() -> &'static tokio::runtime::Runtime {
@@ -54,18 +55,18 @@ fn quota_color(remaining_pct: f64) -> Rgba {
 }
 
 pub fn refresh_store_quotas_blocking() -> Option<AccountStore> {
-    let mut store = load_store().ok()?;
-    let updated = tokio_rt().block_on(async move {
+    let store = load_store().ok()?;
+    refresh_quotas_blocking(store)
+}
+
+fn refresh_quotas_blocking(mut store: AccountStore) -> Option<AccountStore> {
+    tokio_rt().block_on(async move {
+        // Detect both Antigravity sessions independently of quota fetch success.
+        antigravity::sync_login_status(&mut store).await;
         if let Ok(client) = codex::create_http_client() {
             for account in &mut store.codex_accounts {
-                if account.auth_expired {
-                    continue;
-                }
-                match codex::fetch_usage(&client, &account.auth_json).await {
-                    Ok((usage, refreshed_auth)) => {
-                        if let Some(new_auth) = refreshed_auth {
-                            account.auth_json = new_auth;
-                        }
+                match codex::fetch_usage(&client, &mut account.auth_json).await {
+                    Ok(usage) => {
                         if usage.plan_type.is_some() {
                             account.plan_type = usage.plan_type.clone();
                         }
@@ -83,32 +84,13 @@ pub fn refresh_store_quotas_blocking() -> Option<AccountStore> {
                 }
             }
         }
-        if let Ok(live) = antigravity::fetch_live_status().await {
-            let email = live.email.clone();
-            let _ = antigravity::capture_current_account(&mut store, Some(live));
-            if let Some(found) = store
-                .antigravity_accounts
-                .iter()
-                .find(|a| a.email.eq_ignore_ascii_case(&email))
-            {
-                store.active_antigravity_id = Some(found.id.clone());
-            }
+        // Always return refreshed tokens and state to the window; a failed save
+        // should be indicated instead of discarding the freshly rotated tokens.
+        if let Err(err) = save_store(&store) {
+            eprintln!("保存刷新结果失败: {err}");
         }
-        if let Ok(live_ide) = antigravity::fetch_ide_live_status().await {
-            let email = live_ide.email.clone();
-            let _ = antigravity::capture_current_ide_account(&mut store, Some(live_ide));
-            if let Some(found) = store
-                .antigravity_ide_accounts
-                .iter()
-                .find(|a| a.email.eq_ignore_ascii_case(&email))
-            {
-                store.active_antigravity_ide_id = Some(found.id.clone());
-            }
-        }
-        let _ = save_store(&store);
-        store
-    });
-    Some(updated)
+        Some(store)
+    })
 }
 
 struct ExportSelection {
@@ -159,9 +141,10 @@ pub struct MainView {
 
 impl MainView {
     pub fn new(tray: Option<Rc<TrayController>>, cx: &mut Context<Self>) -> Self {
+        let refreshing = cx.global::<AppGlobal>().refresh_running;
         let mut store = load_store().unwrap_or_default();
         // 首次启动时若本地为空，自动探测当前已登录的 Codex 账号
-        if store.codex_accounts.is_empty() {
+        if !refreshing && store.codex_accounts.is_empty() {
             let _ = codex::capture_current_account(&mut store);
             let _ = save_store(&store);
         }
@@ -169,8 +152,8 @@ impl MainView {
         let view = Self {
             store,
             platform: Platform::Codex,
-            busy: false,
-            status_message: "就绪".to_string(),
+            busy: refreshing,
+            status_message: if refreshing { "正在刷新额度...".into() } else { "就绪".into() },
             tray,
             export_modal: None,
             available_update: None,
@@ -178,14 +161,6 @@ impl MainView {
             update_message: String::new(),
         };
         view.update_tray_title();
-
-        // 窗口打开后立即后台刷新一次额度
-        cx.spawn(async move |this, cx| {
-            let _ = this.update(cx, |this, cx| {
-                this.refresh_all_quotas(cx);
-            });
-        })
-        .detach();
 
         view
     }
@@ -582,92 +557,44 @@ impl MainView {
     }
 
     pub fn refresh_all_quotas(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || !crate::begin_refresh(cx) {
             return;
         }
         self.busy = true;
-        self.status_message = "正在刷新额度...".to_string();
+        self.status_message = "正在刷新额度...".into();
         cx.notify();
 
-        let mut store_clone = self.store.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    tokio_rt().block_on(async move {
-                        // 1. 刷新所有 Codex 账号额度
-                        if let Ok(client) = codex::create_http_client() {
-                            for account in &mut store_clone.codex_accounts {
-                                match codex::fetch_usage(&client, &account.auth_json).await {
-                                    Ok((usage, refreshed_auth)) => {
-                                        if let Some(new_auth) = refreshed_auth {
-                                            account.auth_json = new_auth;
-                                        }
-                                        if usage.plan_type.is_some() {
-                                            account.plan_type = usage.plan_type.clone();
-                                        }
-                                        account.usage = Some(usage);
-                                        account.auth_expired = false;
-                                        account.usage_error = None;
-                                    }
-                                    Err(err) => {
-                                        if err.is_auth_expired() {
-                                            account.auth_expired = true;
-                                            account.usage = None;
-                                        }
-                                        account.usage_error = Some(err.into_message());
-                                    }
-                                }
-                            }
-                        }
-
-                        // 2. 探测本地运行中的 Antigravity 实时额度并自动同步
-                        if let Ok(live) = antigravity::fetch_live_status().await {
-                            let email = live.email.clone();
-                            let _ = antigravity::capture_current_account(&mut store_clone, Some(live));
-                            if let Some(found) = store_clone
-                                .antigravity_accounts
-                                .iter()
-                                .find(|a| a.email.eq_ignore_ascii_case(&email))
-                            {
-                                store_clone.active_antigravity_id = Some(found.id.clone());
-                            }
-                        }
-
-                        // 3. 探测本地运行中的 Antigravity IDE 实时额度并自动同步
-                        if let Ok(live_ide) = antigravity::fetch_ide_live_status().await {
-                            let email = live_ide.email.clone();
-                            let _ = antigravity::capture_current_ide_account(
-                                &mut store_clone,
-                                Some(live_ide),
-                            );
-                            if let Some(found) = store_clone
-                                .antigravity_ide_accounts
-                                .iter()
-                                .find(|a| a.email.eq_ignore_ascii_case(&email))
-                            {
-                                store_clone.active_antigravity_ide_id = Some(found.id.clone());
-                            }
-                        }
-
-                        let _ = save_store(&store_clone);
-                        store_clone
-                    })
-                })
+        let store = self.store.clone();
+        cx.spawn(async move |_this, cx| {
+            let result = cx.background_executor()
+                .spawn(async move { refresh_quotas_blocking(store) })
                 .await;
-
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                this.store = result;
-                this.status_message = format!(
-                    "已刷新 · {}",
-                    chrono::Local::now().format("%H:%M:%S")
-                );
-                this.update_tray_title();
-                cx.notify();
-            });
+            let _ = cx.update(|cx| crate::finish_refresh(cx, result));
         })
         .detach();
+    }
+
+    pub fn finish_refresh(&mut self, result: Option<AccountStore>, cx: &mut Context<Self>) {
+        self.busy = false;
+        if let Some(store) = result {
+            self.store = store;
+            self.status_message = format!("已刷新 · {}", chrono::Local::now().format("%H:%M:%S"));
+            self.update_tray_title();
+        } else {
+            self.status_message = "刷新失败：无法读取账号数据".into();
+        }
+        cx.notify();
+    }
+
+    fn configure_refresh(&mut self, settings: RefreshSettings, cx: &mut Context<Self>) {
+        let settings = settings.normalized();
+        if let Err(err) = settings.save() {
+            self.status_message = format!("保存刷新设置失败：{err}");
+            cx.notify();
+            return;
+        }
+        cx.global_mut::<AppGlobal>().refresh.configure(settings, std::time::Instant::now());
+        cx.notify();
     }
 
     fn switch_codex(&mut self, id: String, cx: &mut Context<Self>) {
@@ -729,6 +656,7 @@ impl MainView {
                 match result {
                     Ok((updated, email)) => {
                         this.store = updated;
+                        this.store.antigravity_login = crate::models::LoginStatus::Local(email.clone());
                         this.status_message = format!("已切换 Antigravity 至 {email}");
                         this.update_tray_title();
                     }
@@ -765,6 +693,7 @@ impl MainView {
                 match result {
                     Ok((updated, email)) => {
                         this.store = updated;
+                        this.store.antigravity_ide_login = crate::models::LoginStatus::Local(email.clone());
                         this.status_message = format!("已切换 Antigravity IDE 至 {email}");
                         this.update_tray_title();
                     }
@@ -779,6 +708,7 @@ impl MainView {
     }
 
     fn delete_codex(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.busy { return; }
         self.store.codex_accounts.retain(|a| a.id != id);
         if self.store.active_codex_id.as_deref() == Some(id) {
             self.store.active_codex_id = None;
@@ -790,6 +720,7 @@ impl MainView {
     }
 
     fn delete_antigravity(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.busy { return; }
         self.store.antigravity_accounts.retain(|a| a.id != id);
         if self.store.active_antigravity_id.as_deref() == Some(id) {
             self.store.active_antigravity_id = None;
@@ -801,6 +732,7 @@ impl MainView {
     }
 
     fn delete_antigravity_ide(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.busy { return; }
         self.store.antigravity_ide_accounts.retain(|a| a.id != id);
         if self.store.active_antigravity_ide_id.as_deref() == Some(id) {
             self.store.active_antigravity_ide_id = None;
@@ -1040,19 +972,14 @@ impl MainView {
             );
         } else if let Some(ref usage) = account.usage {
             let mut bars = div().flex().flex_col().gap(px(8.0));
-            if let Some(ref w5) = usage.five_hour {
+            for window in usage.windows() {
                 bars = bars.child(Self::render_progress_bar(
-                    "5h 额度",
-                    w5.remaining_percent(),
-                    format_reset_countdown(w5.reset_at),
+                    &window.label(), window.remaining_percent(), window.reset_countdown(),
                 ));
             }
-            if let Some(ref w1) = usage.one_week {
-                bars = bars.child(Self::render_progress_bar(
-                    "周额度",
-                    w1.remaining_percent(),
-                    format_reset_countdown(w1.reset_at),
-                ));
+            if usage.windows().next().is_none() {
+                bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                    .child("账号已识别，但服务端暂无额度窗口"));
             }
             if let Some(ref err) = account.usage_error {
                 bars = bars.child(
@@ -1180,7 +1107,9 @@ impl MainView {
                                     this.switch_antigravity(id_switch.clone(), cx);
                                 }
                             }))
-                            .child(if is_active { "当前使用" } else { "切换" }),
+                            .child(if is_active {
+                        if self.store.antigravity_login.is_live_for(&account.email) { "当前使用" } else { "本地账号" }
+                    } else { "切换" }),
                     )
                     .child(
                         div()
@@ -1203,6 +1132,14 @@ impl MainView {
 
         if let Some(ref usage) = account.usage {
             let mut bars = div().flex().flex_col().gap(px(8.0));
+            if !self.store.antigravity_login.is_live_for(&account.email) {
+                bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                    .child("上次额度快照（非实时）"));
+            }
+            if usage.buckets.is_empty() {
+                bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                    .child("服务端暂无模型额度数据"));
+            }
             for bucket in &usage.buckets {
                 let reset = bucket
                     .reset_time
@@ -1334,7 +1271,9 @@ impl MainView {
                                     this.switch_antigravity_ide(id_switch.clone(), cx);
                                 }
                             }))
-                            .child(if is_active { "当前使用" } else { "切换" }),
+                            .child(if is_active {
+                        if self.store.antigravity_ide_login.is_live_for(&account.email) { "当前使用" } else { "本地账号" }
+                    } else { "切换" }),
                     )
                     .child(
                         div()
@@ -1357,6 +1296,14 @@ impl MainView {
 
         if let Some(ref usage) = account.usage {
             let mut bars = div().flex().flex_col().gap(px(8.0));
+            if !self.store.antigravity_ide_login.is_live_for(&account.email) {
+                bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                    .child("上次额度快照（非实时）"));
+            }
+            if usage.buckets.is_empty() {
+                bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
+                    .child("服务端暂无模型额度数据"));
+            }
             for bucket in &usage.buckets {
                 let reset = bucket
                     .reset_time
@@ -1963,6 +1910,15 @@ impl Render for MainView {
             .p(px(16.0))
             .overflow_y_scroll();
 
+        if let Some(login) = match self.platform {
+            Platform::Codex => None,
+            Platform::Antigravity => Some(&self.store.antigravity_login),
+            Platform::AntigravityIde => Some(&self.store.antigravity_ide_login),
+        } {
+            list = list.child(div().px(px(10.0)).py(px(8.0)).rounded(px(6.0))
+                .bg(rgb(BG_CARD)).text_xs().text_color(rgb(TEXT_SECONDARY)).child(login.text()));
+        }
+
         match self.platform {
             Platform::Codex => {
                 if self.store.codex_accounts.is_empty() {
@@ -2026,6 +1982,32 @@ impl Render for MainView {
             }
         }
 
+        let refresh_settings = cx.global::<AppGlobal>().refresh.settings;
+        let refresh_controls = div()
+            .flex().flex_row().items_center().gap(px(8.0))
+            .px(px(16.0)).h(px(34.0)).flex_shrink_0()
+            .bg(rgb(BG_SURFACE)).border_t_1().border_color(rgb(BORDER_SUBTLE)).text_xs()
+            .child(format!("自动刷新 · 每 {} 分钟", refresh_settings.interval_minutes))
+            .children([(-10, "−10"), (-1, "−1"), (1, "+1"), (10, "+10")].into_iter().map(|(delta, label)| {
+                div().id(SharedString::from(format!("refresh-interval-{delta}")))
+                    .px(px(7.0)).py(px(3.0)).rounded(px(4.0)).bg(rgb(0x2b2f3a))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let settings = cx.global::<AppGlobal>().refresh.settings.adjusted(delta);
+                        this.configure_refresh(settings, cx);
+                    }))
+                    .child(label)
+            }))
+            .child(div().id("toggle-auto-refresh").px(px(9.0)).py(px(3.0)).rounded(px(4.0))
+                .bg(rgb(if refresh_settings.enabled { 0x45272a } else { 0x1f3a2e }))
+                .text_color(rgb(if refresh_settings.enabled { 0xfca5a5 } else { 0x86efac }))
+                .cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                    let mut settings = cx.global::<AppGlobal>().refresh.settings;
+                    settings.enabled = !settings.enabled;
+                    this.configure_refresh(settings, cx);
+                }))
+                .child(if refresh_settings.enabled { "停止自动刷新" } else { "恢复自动刷新" }));
+
         let footer = div()
             .flex()
             .flex_row()
@@ -2042,7 +2024,7 @@ impl Render for MainView {
             .child(
                 div()
                     .text_color(rgb(TEXT_MUTED))
-                    .child("GPUI · 60s 自动轮询"),
+                    .child(if refresh_settings.enabled { "自动刷新已开启" } else { "自动刷新已停止" }),
             );
 
         let update_bar = div()
@@ -2100,6 +2082,7 @@ impl Render for MainView {
             .text_color(rgb(TEXT_PRIMARY))
             .child(titlebar)
             .child(list)
+            .child(refresh_controls)
             .child(footer)
             .child(update_bar)
             .when(self.export_modal.is_some(), |el| {
