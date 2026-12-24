@@ -1108,7 +1108,7 @@ impl MainView {
                                 }
                             }))
                             .child(if is_active {
-                        if self.store.antigravity_login.is_live_for(&account.email) { "当前使用" } else { "本地账号" }
+                        if matches!(&self.store.antigravity_login, crate::models::LoginStatus::CliVerified(_) | crate::models::LoginStatus::CliVerifiedWithoutBackup(_)) { "当前账号" } else if self.store.antigravity_login.is_live_for(&account.email) { "当前使用" } else { "本地账号" }
                     } else { "切换" }),
                     )
                     .child(
@@ -1135,6 +1135,11 @@ impl MainView {
             if !self.store.antigravity_login.is_live_for(&account.email) {
                 bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
                     .child("上次额度快照（非实时）"));
+                if is_active {
+                    if let Some(ref reason) = account.usage_error {
+                        bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(reason.clone()));
+                    }
+                }
             }
             if usage.buckets.is_empty() {
                 bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
@@ -1708,6 +1713,40 @@ impl MainView {
     }
 }
 
+struct FooterTooltip(SharedString);
+
+impl Render for FooterTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(320.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(rgb(BORDER_SUBTLE))
+            .bg(rgb(BG_SURFACE))
+            .text_xs()
+            .text_color(rgb(TEXT_PRIMARY))
+            .whitespace_normal()
+            .child(self.0.clone())
+    }
+}
+
+fn footer_tooltip(message: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let message = message.into();
+    move |_, cx| cx.new(|_| FooterTooltip(message.clone())).into()
+}
+
+fn footer_status(id: &'static str, message: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w(px(0.0))
+        .truncate()
+        .tooltip(footer_tooltip(message.clone()))
+        .child(message)
+}
+
 impl Render for MainView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_codex = self.platform == Platform::Codex;
@@ -1883,22 +1922,6 @@ impl Render for MainView {
                             }))
                             .child("导出"),
                     )
-                    .child(
-                        div()
-                            .id("btn-refresh")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(6.0))
-                            .bg(rgb(ACCENT_BLUE))
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xffffff))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_all_quotas(cx);
-                            }))
-                            .child(if self.busy { "处理中..." } else { "刷新" }),
-                    ),
             );
 
         let mut list = div()
@@ -1983,94 +2006,139 @@ impl Render for MainView {
         }
 
         let refresh_settings = cx.global::<AppGlobal>().refresh.settings;
-        let refresh_controls = div()
-            .flex().flex_row().items_center().gap(px(8.0))
-            .px(px(16.0)).h(px(34.0)).flex_shrink_0()
-            .bg(rgb(BG_SURFACE)).border_t_1().border_color(rgb(BORDER_SUBTLE)).text_xs()
-            .child(format!("自动刷新 · 每 {} 分钟", refresh_settings.interval_minutes))
-            .children([(-10, "−10"), (-1, "−1"), (1, "+1"), (10, "+10")].into_iter().map(|(delta, label)| {
-                div().id(SharedString::from(format!("refresh-interval-{delta}")))
-                    .px(px(7.0)).py(px(3.0)).rounded(px(4.0)).bg(rgb(0x2b2f3a))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let settings = cx.global::<AppGlobal>().refresh.settings.adjusted(delta);
-                        this.configure_refresh(settings, cx);
-                    }))
-                    .child(label)
-            }))
-            .child(div().id("toggle-auto-refresh").px(px(9.0)).py(px(3.0)).rounded(px(4.0))
-                .bg(rgb(if refresh_settings.enabled { 0x45272a } else { 0x1f3a2e }))
-                .text_color(rgb(if refresh_settings.enabled { 0xfca5a5 } else { 0x86efac }))
-                .cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
-                    let mut settings = cx.global::<AppGlobal>().refresh.settings;
-                    settings.enabled = !settings.enabled;
-                    this.configure_refresh(settings, cx);
+        let refreshing = cx.global::<AppGlobal>().refresh_running;
+        let interval_button = |delta, label| {
+            let enabled = refresh_settings.adjusted(delta) != refresh_settings;
+            div()
+                .id(SharedString::from(format!("refresh-interval-{delta}")))
+                .px(px(4.0))
+                .py(px(3.0))
+                .rounded(px(3.0))
+                .text_color(rgb(if enabled { TEXT_SECONDARY } else { TEXT_MUTED }))
+                .when(enabled, |button| {
+                    button.cursor_pointer().hover(|style| style.bg(rgb(0x323642)))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let current = cx.global::<AppGlobal>().refresh.settings;
+                    let adjusted = current.adjusted(delta);
+                    if adjusted != current {
+                        this.configure_refresh(adjusted, cx);
+                    }
                 }))
-                .child(if refresh_settings.enabled { "停止自动刷新" } else { "恢复自动刷新" }));
+                .child(label)
+        };
 
+        // Keep all refresh and update controls in one compact footer. Fixed controls
+        // never shrink; status text uses the remaining width and expands on hover.
         let footer = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .h(px(30.0))
-            .px(px(16.0))
-            .bg(rgb(BG_SURFACE))
-            .border_t_1()
-            .border_color(rgb(BORDER_SUBTLE))
-            .text_xs()
-            .text_color(rgb(TEXT_SECONDARY))
-            .child(self.status_message.clone())
-            .child(
-                div()
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(if refresh_settings.enabled { "自动刷新已开启" } else { "自动刷新已停止" }),
-            );
-
-        let update_bar = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(16.0))
-            .h(px(32.0))
+            .gap(px(6.0))
+            .h(px(34.0))
+            .px(px(10.0))
             .flex_shrink_0()
             .bg(rgb(BG_SURFACE))
             .border_t_1()
             .border_color(rgb(BORDER_SUBTLE))
             .text_xs()
             .text_color(rgb(TEXT_SECONDARY))
-            .child(format!("AI Switcher v{}", update::CURRENT_VERSION))
             .child(
                 div()
-                    .id("check-update")
-                    .text_color(rgb(if self.update_busy {
-                        TEXT_MUTED
-                    } else {
-                        ACCENT_BLUE
-                    }))
-                    .when(!self.update_busy, |button| button.cursor_pointer())
-                    .on_click(cx.listener(|this, _, _, cx| this.check_for_update(cx)))
-                    .child("检查更新"),
-            )
-            .when_some(
-                self.available_update.as_ref().filter(|_| !self.update_busy),
-                |bar, update| {
-                    bar.child(
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(
                         div()
-                            .id("open-update")
-                            .text_color(rgb(ACCENT_BLUE))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.open_update(cx)))
-                            .child(update.action_label()),
+                            .id("btn-refresh")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(if self.busy { 0x2b2f3a } else { ACCENT_BLUE }))
+                            .text_color(rgb(if self.busy { TEXT_MUTED } else { 0xffffff }))
+                            .when(!self.busy, |button| button.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_all_quotas(cx)))
+                            .tooltip(footer_tooltip("立即刷新额度"))
+                            .child(if refreshing { "刷新中" } else { "刷新" }),
                     )
-                },
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(1.0))
+                            .px(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(BG_WINDOW))
+                            .child(interval_button(-10, "−10"))
+                            .child(interval_button(-1, "−"))
+                            .child(
+                                div()
+                                    .id("refresh-interval")
+                                    .px(px(3.0))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .tooltip(footer_tooltip("自动刷新间隔（分钟，1–1440）"))
+                                    .child(format!("{}分", refresh_settings.interval_minutes)),
+                            )
+                            .child(interval_button(1, "+"))
+                            .child(interval_button(10, "+10")),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-auto-refresh")
+                            .px(px(5.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(if refresh_settings.enabled { 0x45272a } else { 0x1f3a2e }))
+                            .text_color(rgb(if refresh_settings.enabled { 0xfca5a5 } else { 0x86efac }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut settings = cx.global::<AppGlobal>().refresh.settings;
+                                settings.enabled = !settings.enabled;
+                                this.configure_refresh(settings, cx);
+                            }))
+                            .tooltip(footer_tooltip(if refresh_settings.enabled {
+                                "暂停自动刷新（仍可手动刷新）"
+                            } else {
+                                "恢复自动刷新"
+                            }))
+                            .child(if refresh_settings.enabled { "暂停" } else { "恢复" }),
+                    ),
             )
+            .child(footer_status("operation-status", self.status_message.clone()))
+            .when(!self.update_message.is_empty(), |bar| {
+                bar.child(footer_status("update-status", self.update_message.clone()))
+            })
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(self.update_message.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(format!("v{}", update::CURRENT_VERSION))
+                    .child(
+                        div()
+                            .id("check-update")
+                            .text_color(rgb(if self.update_busy { TEXT_MUTED } else { ACCENT_BLUE }))
+                            .when(!self.update_busy, |button| button.cursor_pointer())
+                            .on_click(cx.listener(|this, _, _, cx| this.check_for_update(cx)))
+                            .child("检查更新"),
+                    )
+                    .when_some(
+                        self.available_update.as_ref().filter(|_| !self.update_busy),
+                        |bar, update| {
+                            bar.child(
+                                div()
+                                    .id("open-update")
+                                    .text_color(rgb(ACCENT_BLUE))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.open_update(cx)))
+                                    .child(update.action_label()),
+                            )
+                        },
+                    ),
             );
 
         div()
@@ -2082,9 +2150,7 @@ impl Render for MainView {
             .text_color(rgb(TEXT_PRIMARY))
             .child(titlebar)
             .child(list)
-            .child(refresh_controls)
             .child(footer)
-            .child(update_bar)
             .when(self.export_modal.is_some(), |el| {
                 el.child(self.render_export_modal(cx))
             })

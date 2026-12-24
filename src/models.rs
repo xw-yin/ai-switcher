@@ -130,6 +130,8 @@ pub enum LoginStatus {
     Live(String),
     Local(String),
     LiveWithoutBackup(String),
+    CliVerified(String),
+    CliVerifiedWithoutBackup(String),
     NotDetected,
     LoggedOut,
 }
@@ -137,7 +139,7 @@ pub enum LoginStatus {
 impl LoginStatus {
     pub fn is_live_for(&self, email: &str) -> bool {
         match self {
-            Self::Live(value) | Self::LiveWithoutBackup(value) => value.eq_ignore_ascii_case(email),
+            Self::Live(value) | Self::LiveWithoutBackup(value) | Self::CliVerified(value) | Self::CliVerifiedWithoutBackup(value) => value.eq_ignore_ascii_case(email),
             _ => false,
         }
     }
@@ -148,6 +150,8 @@ impl LoginStatus {
             Self::Live(email) => format!("登录状态：已确认 · {email}"),
             Self::Local(email) => format!("登录状态：本地凭据 · {email}（实时未验证）"),
             Self::LiveWithoutBackup(email) => format!("登录状态：已确认 · {email}（凭据未能备份）"),
+            Self::CliVerified(email) => format!("登录状态：CLI 已验证 · {email}"),
+            Self::CliVerifiedWithoutBackup(email) => format!("登录状态：CLI 已验证 · {email}（桌面凭据未备份）"),
             Self::NotDetected => "登录状态：未检测到有效凭据（未确认登出）".into(),
             Self::LoggedOut => "登录状态：已登出，请重新登录".into(),
         }

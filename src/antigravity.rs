@@ -298,6 +298,8 @@ impl From<String> for LiveStatusError {
 
 pub struct LiveAntigravityStatus {
     pub email: String,
+    // CLI verifies the account's quota, not the desktop process session.
+    pub via_cli: bool,
     pub plan_name: Option<String>,
     pub usage: AntigravityUsage,
 }
@@ -504,8 +506,148 @@ async fn fetch_live_status_for(for_ide: bool) -> Result<LiveAntigravityStatus, L
     Err(LiveStatusError::Unavailable(format!("读取 Antigravity 状态失败: {last_err}")))
 }
 
+// Newer Antigravity App builds authenticate the local language server through
+// an internal host bridge, rather than exposing a CSRF flag. Use Google's
+// supported, non-interactive CLI instead of trying to extract bridge credentials.
+fn find_agy_cli() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = dirs::data_local_dir() {
+            candidates.push(dir.join("agy").join("bin").join("agy.exe"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local").join("bin").join("agy"));
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        let executable = if cfg!(windows) { "agy.exe" } else { "agy" };
+        candidates.extend(std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute()).map(|dir| dir.join(executable)));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+async fn run_agy(cli: &std::path::Path, args: &[&str]) -> Result<std::process::Output, String> {
+    let mut command = tokio::process::Command::new(cli);
+    command.args(args)
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    command.creation_flags(0x0800_0000);
+    tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await.map_err(|_| "Antigravity CLI 查询超时".to_string())?
+        .map_err(|_| "无法启动 Antigravity CLI".to_string())
+}
+
+fn parse_cli_login_email(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("Signed in as ")?;
+        let email = rest.split_whitespace().next()?;
+        (email.contains('@') && !email.starts_with('@') && !email.ends_with('@'))
+            .then(|| email.to_string())
+    })
+}
+
+async fn cli_login_email(cli: &std::path::Path) -> Result<String, String> {
+    let result = run_agy(cli, &["login", "--status"]).await?;
+    if !result.status.success() {
+        return Err("Antigravity CLI 未登录，请使用 agy login 登录相同账号".into());
+    }
+    parse_cli_login_email(&String::from_utf8_lossy(&result.stdout))
+        .or_else(|| parse_cli_login_email(&String::from_utf8_lossy(&result.stderr)))
+        .ok_or_else(|| "Antigravity CLI 未返回可确认的登录邮箱".into())
+}
+
+fn parse_cli_usage(payload: &Value, email: String) -> Result<LiveAntigravityStatus, String> {
+    if payload.get("status").and_then(Value::as_str) != Some("SUCCESS")
+        || payload.pointer("/command/name").and_then(Value::as_str) != Some("usage")
+    {
+        return Err("Antigravity CLI 未返回成功的额度响应".into());
+    }
+    let data = payload.pointer("/command/data")
+        .ok_or_else(|| "Antigravity CLI 缺少额度数据".to_string())?;
+    let groups = data.get("groups").and_then(Value::as_array)
+        .ok_or_else(|| "Antigravity CLI 缺少额度分组".to_string())?;
+    let plan_name = data.get("plan_name").or_else(|| data.get("planName"))
+        .and_then(Value::as_str).filter(|name| !name.is_empty()).map(str::to_string);
+    let mut buckets = Vec::new();
+    for group in groups {
+        let group_name = group.get("name").and_then(Value::as_str).unwrap_or("模型");
+        let Some(windows) = group.get("buckets").and_then(Value::as_array) else { continue; };
+        for bucket in windows {
+            let Some(remaining) = bucket.get("remaining_fraction").and_then(Value::as_f64) else {
+                continue;
+            };
+            if !remaining.is_finite() || !(0.0..=1.0).contains(&remaining) {
+                continue;
+            }
+            let window = match bucket.get("window").and_then(Value::as_str) {
+                Some("weekly") => "每周",
+                Some("five_hour" | "five_hours" | "5h" | "five-hour" | "5_hour" | "5_hourly") => "5 小时",
+                Some("daily") => "每日",
+                Some("monthly") => "每月",
+                _ => bucket.get("name").and_then(Value::as_str).unwrap_or("额度"),
+            };
+            let group_label = group_name.strip_suffix(" Models").unwrap_or(group_name);
+            buckets.push(AntigravityQuotaBucket {
+                label: format!("{group_label} · {window}"),
+                remaining_percent: remaining * 100.0,
+                reset_time: bucket.get("reset_time").and_then(Value::as_str).map(str::to_string),
+            });
+        }
+    }
+    // A weekly-only account may be Free or AI Plus; do not infer a plan from
+    // available models, quota windows, or absent fields.
+    Ok(LiveAntigravityStatus {
+        email,
+        via_cli: true,
+        plan_name: plan_name.clone(),
+        usage: AntigravityUsage { fetched_at: now_unix_seconds(), plan_name, buckets },
+    })
+}
+
+async fn fetch_cli_status_for_desktop() -> Result<LiveAntigravityStatus, String> {
+    let expected = read_app_storage_username()
+        .ok_or_else(|| "未检测到 Antigravity 桌面账号".to_string())?;
+    let cli = find_agy_cli().ok_or_else(||
+        "新版 Antigravity 请安装官方 agy CLI（1.5.22+）并登录相同账号以刷新额度".to_string())?;
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        let before = cli_login_email(&cli).await?;
+        if !before.eq_ignore_ascii_case(&expected) {
+            return Err("Antigravity 与 CLI 登录邮箱不同，未读取其他账号额度".into());
+        }
+        let result = run_agy(&cli, &["usage", "--json"]).await?;
+        if !result.status.success() {
+            return Err("Antigravity CLI 额度查询失败，请确认 CLI 版本和登录状态".into());
+        }
+        let payload: Value = serde_json::from_slice(&result.stdout)
+            .map_err(|_| "Antigravity CLI 额度响应无法解析".to_string())?;
+        // Don't attach quota to the wrong account if the CLI or desktop login
+        // changes while the network query is in flight.
+        let after = cli_login_email(&cli).await?;
+        if !after.eq_ignore_ascii_case(&expected)
+            || !read_app_storage_username().is_some_and(|current| current.eq_ignore_ascii_case(&expected))
+        {
+            return Err("刷新期间 Antigravity 登录账号发生变化，已放弃该次额度结果".into());
+        }
+        parse_cli_usage(&payload, expected)
+    }).await.map_err(|_| "Antigravity CLI 刷新超时".to_string())?;
+    result
+}
+
 pub async fn fetch_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
-    fetch_live_status_for(false).await
+    match fetch_live_status_for(false).await {
+        Ok(status) => Ok(status),
+        Err(LiveStatusError::LoggedOut) => Err(LiveStatusError::LoggedOut),
+        Err(LiveStatusError::Unavailable(_)) => fetch_cli_status_for_desktop().await.map_err(LiveStatusError::Unavailable),
+    }
 }
 
 pub async fn fetch_ide_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
@@ -585,6 +727,7 @@ fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, L
 
     Ok(LiveAntigravityStatus {
         email,
+        via_cli: false,
         plan_name: plan_name.clone(),
         usage: AntigravityUsage {
             fetched_at: now_unix_seconds(),
@@ -603,27 +746,33 @@ pub async fn sync_login_status(store: &mut AccountStore) {
         Ok(status) => {
             let email = status.email.clone();
             let usage = status.usage.clone();
+            let via_cli = status.via_cli;
             if capture_current_account(store, Some(status)).is_ok() {
-                LoginStatus::Live(email)
+                if via_cli { LoginStatus::CliVerified(email) } else { LoginStatus::Live(email) }
             } else {
                 store.active_antigravity_id = None;
                 if let Some(account) = store.antigravity_accounts.iter_mut()
                     .find(|a| a.email.eq_ignore_ascii_case(&email))
                 {
-                    account.plan_name = usage.plan_name.clone().or(account.plan_name.take());
+                    account.plan_name = if via_cli { usage.plan_name.clone() } else { usage.plan_name.clone().or(account.plan_name.take()) };
                     account.usage = Some(usage);
                     account.usage_error = None;
                     store.active_antigravity_id = Some(account.id.clone());
                 }
-                LoginStatus::LiveWithoutBackup(email)
+                if via_cli { LoginStatus::CliVerifiedWithoutBackup(email) } else { LoginStatus::LiveWithoutBackup(email) }
             }
         }
         Err(LiveStatusError::LoggedOut) => {
             store.active_antigravity_id = None;
             LoginStatus::LoggedOut
         }
-        Err(LiveStatusError::Unavailable(_)) => match capture_current_account(store, None) {
-            Ok(email) => LoginStatus::Local(email),
+        Err(LiveStatusError::Unavailable(reason)) => match capture_current_account(store, None) {
+            Ok(email) => {
+                if let Some(account) = store.antigravity_accounts.iter_mut().find(|a| a.email.eq_ignore_ascii_case(&email)) {
+                    account.usage_error = Some(reason);
+                }
+                LoginStatus::Local(email)
+            },
             Err(_) => {
                 store.active_antigravity_id = None;
                 LoginStatus::NotDetected
@@ -690,6 +839,7 @@ pub fn capture_current_account(
         return Err("未在系统钥匙串中找到 Antigravity 凭证".to_string());
     }
 
+    let via_cli = live.as_ref().is_some_and(|l| l.via_cli);
     let plan_name = live.as_ref().and_then(|l| l.plan_name.clone());
     let usage = live.map(|l| l.usage);
 
@@ -705,7 +855,8 @@ pub fn capture_current_account(
             existing.scoped_keychain_account = scoped_account;
             existing.scoped_keychain_secret = scoped_secret;
         }
-        if plan_name.is_some() {
+        // A CLI response without a plan must not show a stale paid badge.
+        if via_cli || plan_name.is_some() {
             existing.plan_name = plan_name;
         }
         if usage.is_some() {
@@ -1023,7 +1174,9 @@ pub async fn login_new_account_and_save(store: &mut AccountStore) -> Result<Stri
             continue;
         }
 
-        match fetch_live_status().await {
+        // CLI authentication is independent of the newly launched desktop.
+        // Do not accept its previously signed-in account as a fresh desktop login.
+        match fetch_live_status_for(false).await {
             Ok(live) => {
                 if let Ok(email) = capture_current_account(store, Some(live)) {
                     save_store(store)?;
@@ -1053,6 +1206,67 @@ pub async fn login_new_account_and_save(store: &mut AccountStore) -> Result<Stri
 mod tests {
     use super::parse_user_status_payload;
     use serde_json::json;
+
+    // Opt-in smoke test on a machine with Antigravity and matching signed-in CLI.
+    // Reads real status/usage, never saves or prints personal account data.
+    #[tokio::test]
+    #[ignore = "requires an installed and authenticated Antigravity CLI"]
+    async fn cli_live_smoke() {
+        let status = super::fetch_live_status().await
+            .expect("new desktop falls back to matching signed-in Antigravity CLI");
+        assert!(status.via_cli);
+        assert!(!status.usage.buckets.is_empty());
+        assert!(status.usage.buckets.iter().all(|b| (0.0..=100.0).contains(&b.remaining_percent)));
+    }
+
+    #[test]
+    fn cli_weekly_only_usage_accepts_free_compatible_response() {
+        let payload = json!({
+            "status": "SUCCESS", "command": {"name": "usage", "data": {
+                "groups": [{"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "name": "Weekly Limit Remaining",
+                     "remaining_fraction": 0.9823, "reset_time": "2026-12-30T10:06:11Z"}
+                ]}]
+            }}
+        });
+        let status = super::parse_cli_usage(&payload, "free@example.com".into()).unwrap();
+        assert!(status.via_cli);
+        assert_eq!(status.email, "free@example.com");
+        assert_eq!(status.plan_name, None);
+        assert_eq!(status.usage.buckets.len(), 1);
+        let bucket = &status.usage.buckets[0];
+        assert_eq!(bucket.label, "Gemini · 每周");
+        assert!((bucket.remaining_percent - 98.23).abs() < 0.001);
+        assert_eq!(bucket.reset_time.as_deref(), Some("2026-12-30T10:06:11Z"));
+    }
+
+    #[test]
+    fn cli_paid_windows_and_zero_quota_are_independent() {
+        let payload = json!({
+            "status": "SUCCESS", "command": {"name": "usage", "data": {
+                "plan_name": "Pro",
+                "groups": [{"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.25},
+                    {"window": "five_hour", "remaining_fraction": 0.0},
+                    {"window": "monthly"}
+                ]}]
+            }}
+        });
+        let status = super::parse_cli_usage(&payload, "paid@example.com".into()).unwrap();
+        assert_eq!(status.plan_name.as_deref(), Some("Pro"));
+        assert_eq!(status.usage.buckets.len(), 2);
+        assert_eq!(status.usage.buckets[1].remaining_percent, 0.0);
+        assert_eq!(status.usage.buckets[1].label, "Gemini · 5 小时");
+        assert!(super::parse_cli_usage(&json!({"status":"ERROR"}), "paid@example.com".into()).is_err());
+    }
+
+    #[test]
+    fn cli_login_requires_explicit_authenticated_email() {
+        assert_eq!(super::parse_cli_login_email("Signed in as free@example.com (Google OAuth).").as_deref(),
+            Some("free@example.com"));
+        assert_eq!(super::parse_cli_login_email("Please sign in as free@example.com"), None);
+        assert_eq!(super::parse_cli_login_email("Signed in as API-key"), None);
+    }
 
     #[test]
     fn groups_antigravity_models_by_family_and_takes_min_remaining() {

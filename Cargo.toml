@@ -1,10 +1,10 @@
 [package]
 name = "ai-switcher"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2021"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "io-util", "process"] }
 reqwest = { version = "0.12", features = ["json", "gzip", "rustls-tls"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
