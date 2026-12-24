@@ -1277,7 +1277,7 @@ impl MainView {
                                 }
                             }))
                             .child(if is_active {
-                        if self.store.antigravity_ide_login.is_live_for(&account.email) { "当前使用" } else { "本地账号" }
+                        if matches!(&self.store.antigravity_ide_login, crate::models::LoginStatus::CliVerified(_) | crate::models::LoginStatus::CliVerifiedWithoutBackup(_)) { "当前账号" } else if self.store.antigravity_ide_login.is_live_for(&account.email) { "当前使用" } else { "本地账号" }
                     } else { "切换" }),
                     )
                     .child(
@@ -1304,6 +1304,11 @@ impl MainView {
             if !self.store.antigravity_ide_login.is_live_for(&account.email) {
                 bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))
                     .child("上次额度快照（非实时）"));
+                if is_active {
+                    if let Some(ref reason) = account.usage_error {
+                        bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED)).child(reason.clone()));
+                    }
+                }
             }
             if usage.buckets.is_empty() {
                 bars = bars.child(div().text_xs().text_color(rgb(TEXT_MUTED))

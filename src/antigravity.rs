@@ -284,7 +284,7 @@ fn write_app_storage_username(email: &str) -> Result<(), String> {
     write_private_atomically(&path, serialized.as_bytes())
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LiveStatusError {
     LoggedOut,
     Unavailable(String),
@@ -296,6 +296,7 @@ impl From<String> for LiveStatusError {
     }
 }
 
+#[derive(Clone)]
 pub struct LiveAntigravityStatus {
     pub email: String,
     // CLI verifies the account's quota, not the desktop process session.
@@ -613,15 +614,36 @@ fn parse_cli_usage(payload: &Value, email: String) -> Result<LiveAntigravityStat
     })
 }
 
-async fn fetch_cli_status_for_desktop() -> Result<LiveAntigravityStatus, String> {
-    let expected = read_app_storage_username()
-        .ok_or_else(|| "未检测到 Antigravity 桌面账号".to_string())?;
+// Read the IDE's own identity and credential-presence in one read-only SQLite
+// statement. A cached userStatus without an OAuth entry is not an IDE login.
+fn read_ide_login_email() -> Option<String> {
+    let path = antigravity_ide_vscdb_path().ok()?;
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let status: String = conn.query_row(
+        "SELECT value FROM ItemTable WHERE key = ?1 AND EXISTS (SELECT 1 FROM ItemTable WHERE key = ?2 AND length(value) > 0)",
+        [VSCDB_USER_STATUS_KEY, VSCDB_OAUTH_KEY],
+        |row| row.get(0),
+    ).ok()?;
+    extract_email_from_vscdb_user_status(&status)
+}
+
+fn read_surface_email(for_ide: bool) -> Option<String> {
+    if for_ide { read_ide_login_email() } else { read_app_storage_username() }
+}
+
+fn surface_name(for_ide: bool) -> &'static str {
+    if for_ide { "Antigravity IDE" } else { "Antigravity" }
+}
+
+// Query the CLI once even if both surfaces need fallback. Its login is its
+// own account: only surfaces with the same local identity may use the result.
+async fn query_matching_cli(expected: &[&str]) -> Result<LiveAntigravityStatus, String> {
     let cli = find_agy_cli().ok_or_else(||
-        "新版 Antigravity 请安装官方 agy CLI（1.5.22+）并登录相同账号以刷新额度".to_string())?;
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        "请安装官方 agy CLI（1.5.22+）并登录相同账号以刷新额度".to_string())?;
+    tokio::time::timeout(Duration::from_secs(30), async {
         let before = cli_login_email(&cli).await?;
-        if !before.eq_ignore_ascii_case(&expected) {
-            return Err("Antigravity 与 CLI 登录邮箱不同，未读取其他账号额度".into());
+        if !expected.iter().any(|email| before.eq_ignore_ascii_case(email)) {
+            return Err("CLI 登录邮箱与当前账号不同，未读取其他账号额度".into());
         }
         let result = run_agy(&cli, &["usage", "--json"]).await?;
         if !result.status.success() {
@@ -629,29 +651,70 @@ async fn fetch_cli_status_for_desktop() -> Result<LiveAntigravityStatus, String>
         }
         let payload: Value = serde_json::from_slice(&result.stdout)
             .map_err(|_| "Antigravity CLI 额度响应无法解析".to_string())?;
-        // Don't attach quota to the wrong account if the CLI or desktop login
-        // changes while the network query is in flight.
         let after = cli_login_email(&cli).await?;
-        if !after.eq_ignore_ascii_case(&expected)
-            || !read_app_storage_username().is_some_and(|current| current.eq_ignore_ascii_case(&expected))
-        {
-            return Err("刷新期间 Antigravity 登录账号发生变化，已放弃该次额度结果".into());
+        if !after.eq_ignore_ascii_case(&before) {
+            return Err("刷新期间 CLI 登录账号发生变化，已放弃该次额度结果".into());
         }
-        parse_cli_usage(&payload, expected)
-    }).await.map_err(|_| "Antigravity CLI 刷新超时".to_string())?;
-    result
+        parse_cli_usage(&payload, before)
+    }).await.map_err(|_| "Antigravity CLI 刷新超时".to_string())?
 }
 
-pub async fn fetch_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
-    match fetch_live_status_for(false).await {
+fn validate_surface_cli(
+    result: &Result<LiveAntigravityStatus, String>,
+    expected: Option<&str>,
+    current: Option<&str>,
+    for_ide: bool,
+) -> Result<LiveAntigravityStatus, LiveStatusError> {
+    let Some(expected) = expected else {
+        return Err(LiveStatusError::Unavailable(format!("未检测到 {} 本地账号凭据", surface_name(for_ide))));
+    };
+    let status = result.as_ref().map_err(|error| LiveStatusError::Unavailable(error.clone()))?;
+    if !status.email.eq_ignore_ascii_case(expected) {
+        return Err(LiveStatusError::Unavailable(format!("{} 与 CLI 登录邮箱不同，未读取其他账号额度", surface_name(for_ide))));
+    }
+    if !current.is_some_and(|email| email.eq_ignore_ascii_case(expected)) {
+        return Err(LiveStatusError::Unavailable(format!("刷新期间 {} 登录账号发生变化，已放弃该次额度结果", surface_name(for_ide))));
+    }
+    Ok(status.clone())
+}
+
+async fn fetch_cli_statuses(
+    desktop: bool,
+    ide: bool,
+) -> (Result<LiveAntigravityStatus, LiveStatusError>, Result<LiveAntigravityStatus, LiveStatusError>) {
+    let desktop_email = desktop.then(|| read_surface_email(false)).flatten();
+    let ide_email = ide.then(|| read_surface_email(true)).flatten();
+    let expected: Vec<&str> = [desktop_email.as_deref(), ide_email.as_deref()].into_iter().flatten().collect();
+    let result = if expected.is_empty() {
+        Err("未检测到本地账号".into())
+    } else {
+        query_matching_cli(&expected).await
+    };
+    let desktop_now = desktop.then(|| read_surface_email(false)).flatten();
+    let ide_now = ide.then(|| read_surface_email(true)).flatten();
+    (
+        validate_surface_cli(&result, desktop_email.as_deref(), desktop_now.as_deref(), false),
+        validate_surface_cli(&result, ide_email.as_deref(), ide_now.as_deref(), true),
+    )
+}
+
+async fn fetch_surface_live_status(for_ide: bool) -> Result<LiveAntigravityStatus, LiveStatusError> {
+    match fetch_live_status_for(for_ide).await {
         Ok(status) => Ok(status),
         Err(LiveStatusError::LoggedOut) => Err(LiveStatusError::LoggedOut),
-        Err(LiveStatusError::Unavailable(_)) => fetch_cli_status_for_desktop().await.map_err(LiveStatusError::Unavailable),
+        Err(LiveStatusError::Unavailable(_)) => {
+            let (desktop, ide) = fetch_cli_statuses(!for_ide, for_ide).await;
+            if for_ide { ide } else { desktop }
+        }
     }
 }
 
+pub async fn fetch_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
+    fetch_surface_live_status(false).await
+}
+
 pub async fn fetch_ide_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
-    fetch_live_status_for(true).await
+    fetch_surface_live_status(true).await
 }
 
 fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, LiveStatusError> {
@@ -740,7 +803,14 @@ fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, L
 // A quota request is not a prerequisite for detecting a local login. Conversely,
 // a remembered username without credentials must not be presented as a verified login.
 pub async fn sync_login_status(store: &mut AccountStore) {
-    let (live, ide_live) = tokio::join!(fetch_live_status(), fetch_ide_live_status());
+    let (mut live, mut ide_live) = tokio::join!(fetch_live_status_for(false), fetch_live_status_for(true));
+    let desktop_fallback = matches!(&live, Err(LiveStatusError::Unavailable(_)));
+    let ide_fallback = matches!(&ide_live, Err(LiveStatusError::Unavailable(_)));
+    if desktop_fallback || ide_fallback {
+        let (desktop, ide) = fetch_cli_statuses(desktop_fallback, ide_fallback).await;
+        if desktop_fallback { live = desktop; }
+        if ide_fallback { ide_live = ide; }
+    }
 
     store.antigravity_login = match live {
         Ok(status) => {
@@ -749,6 +819,8 @@ pub async fn sync_login_status(store: &mut AccountStore) {
             let via_cli = status.via_cli;
             if capture_current_account(store, Some(status)).is_ok() {
                 if via_cli { LoginStatus::CliVerified(email) } else { LoginStatus::Live(email) }
+            } else if via_cli && !read_app_storage_username().is_some_and(|local| local.eq_ignore_ascii_case(&email)) {
+                capture_desktop_local_status(store, "刷新期间桌面登录账号发生变化".into())
             } else {
                 store.active_antigravity_id = None;
                 if let Some(account) = store.antigravity_accounts.iter_mut()
@@ -766,51 +838,69 @@ pub async fn sync_login_status(store: &mut AccountStore) {
             store.active_antigravity_id = None;
             LoginStatus::LoggedOut
         }
-        Err(LiveStatusError::Unavailable(reason)) => match capture_current_account(store, None) {
-            Ok(email) => {
-                if let Some(account) = store.antigravity_accounts.iter_mut().find(|a| a.email.eq_ignore_ascii_case(&email)) {
-                    account.usage_error = Some(reason);
-                }
-                LoginStatus::Local(email)
-            },
-            Err(_) => {
-                store.active_antigravity_id = None;
-                LoginStatus::NotDetected
-            }
-        }
+        Err(LiveStatusError::Unavailable(reason)) => capture_desktop_local_status(store, reason),
     };
 
     store.antigravity_ide_login = match ide_live {
         Ok(status) => {
             let email = status.email.clone();
             let usage = status.usage.clone();
+            let via_cli = status.via_cli;
             if capture_current_ide_account(store, Some(status)).is_ok() {
-                LoginStatus::Live(email)
+                if via_cli { LoginStatus::CliVerified(email) } else { LoginStatus::Live(email) }
+            } else if via_cli && !read_ide_login_email().is_some_and(|local| local.eq_ignore_ascii_case(&email)) {
+                // A login switch during capture must never make the previous
+                // CLI account appear active in the IDE.
+                capture_ide_local_status(store, "刷新期间 IDE 登录账号发生变化".into())
             } else {
                 store.active_antigravity_ide_id = None;
                 if let Some(account) = store.antigravity_ide_accounts.iter_mut()
                     .find(|a| a.email.eq_ignore_ascii_case(&email))
                 {
-                    account.plan_name = usage.plan_name.clone().or(account.plan_name.take());
+                    account.plan_name = if via_cli { usage.plan_name.clone() } else { usage.plan_name.clone().or(account.plan_name.take()) };
                     account.usage = Some(usage);
                     account.usage_error = None;
                     store.active_antigravity_ide_id = Some(account.id.clone());
                 }
-                LoginStatus::LiveWithoutBackup(email)
+                if via_cli { LoginStatus::CliVerifiedWithoutBackup(email) } else { LoginStatus::LiveWithoutBackup(email) }
             }
         }
         Err(LiveStatusError::LoggedOut) => {
             store.active_antigravity_ide_id = None;
             LoginStatus::LoggedOut
         }
-        Err(LiveStatusError::Unavailable(_)) => match capture_current_ide_account(store, None) {
-            Ok(email) => LoginStatus::Local(email),
-            Err(_) => {
-                store.active_antigravity_ide_id = None;
-                LoginStatus::NotDetected
-            }
-        }
+        Err(LiveStatusError::Unavailable(reason)) => capture_ide_local_status(store, reason),
     };
+}
+
+fn capture_desktop_local_status(store: &mut AccountStore, reason: String) -> LoginStatus {
+    match capture_current_account(store, None) {
+        Ok(email) => {
+            if let Some(account) = store.antigravity_accounts.iter_mut().find(|a| a.email.eq_ignore_ascii_case(&email)) {
+                account.usage_error = Some(reason);
+            }
+            LoginStatus::Local(email)
+        }
+        Err(_) => {
+            store.active_antigravity_id = None;
+            LoginStatus::NotDetected
+        }
+    }
+}
+
+fn capture_ide_local_status(store: &mut AccountStore, reason: String) -> LoginStatus {
+    match capture_current_ide_account(store, None) {
+        Ok(email) => {
+            if let Some(account) = store.antigravity_ide_accounts.iter_mut().find(|a| a.email.eq_ignore_ascii_case(&email)) {
+                account.usage_error = Some(reason);
+            }
+            LoginStatus::Local(email)
+        }
+        Err(_) => {
+            store.active_antigravity_ide_id = None;
+            LoginStatus::NotDetected
+        }
+    }
 }
 
 pub fn capture_current_account(
@@ -823,10 +913,11 @@ pub fn capture_current_account(
         .or_else(read_app_storage_username)
         .ok_or_else(|| "无法识别当前 Antigravity 登录账号（请先打开 Antigravity）".to_string())?;
 
-    if let Some(local_email) = read_app_storage_username() {
-        if !local_email.eq_ignore_ascii_case(&email) {
-            return Err("实时登录账号与本地凭据账号不一致，暂不备份".to_string());
-        }
+    let local_email = read_app_storage_username();
+    if local_email.as_deref().is_some_and(|local| !local.eq_ignore_ascii_case(&email))
+        || (live.as_ref().is_some_and(|status| status.via_cli) && local_email.is_none())
+    {
+        return Err("实时登录账号与本地凭据账号不一致，暂不备份".to_string());
     }
 
     let keychain_secret = read_keychain_secret(KEYCHAIN_SERVICE, KEYCHAIN_DEFAULT_ACCOUNT);
@@ -942,11 +1033,16 @@ pub fn capture_current_ide_account(
     store: &mut AccountStore,
     live: Option<LiveAntigravityStatus>,
 ) -> Result<String, String> {
-    let oauth_token = read_vscdb_key(VSCDB_OAUTH_KEY)
+    let path = antigravity_ide_vscdb_path()?;
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| "无法读取 Antigravity IDE 本地凭据".to_string())?;
+    let (oauth_token, user_status, model_credits, profile_url): (Option<String>, Option<String>, Option<String>, Option<String>) = conn.query_row(
+        "SELECT (SELECT value FROM ItemTable WHERE key = ?1), (SELECT value FROM ItemTable WHERE key = ?2), (SELECT value FROM ItemTable WHERE key = ?3), (SELECT value FROM ItemTable WHERE key = ?4)",
+        [VSCDB_OAUTH_KEY, VSCDB_USER_STATUS_KEY, VSCDB_MODEL_CREDITS_KEY, VSCDB_PROFILE_URL_KEY],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).map_err(|_| "无法读取 Antigravity IDE 本地凭据".to_string())?;
+    let oauth_token = oauth_token.filter(|value| !value.is_empty())
         .ok_or_else(|| "未在 Antigravity IDE state.vscdb 中找到登录凭证".to_string())?;
-    let user_status = read_vscdb_key(VSCDB_USER_STATUS_KEY);
-    let model_credits = read_vscdb_key(VSCDB_MODEL_CREDITS_KEY);
-    let profile_url = read_vscdb_key(VSCDB_PROFILE_URL_KEY);
 
     let email = live
         .as_ref()
@@ -958,10 +1054,12 @@ pub fn capture_current_ide_account(
         })
         .ok_or_else(|| "无法从 Antigravity IDE 解析当前登录邮箱".to_string())?;
 
-    if let Some(local_email) = user_status.as_deref().and_then(extract_email_from_vscdb_user_status) {
-        if !local_email.eq_ignore_ascii_case(&email) {
-            return Err("实时 IDE 登录账号与本地凭据账号不一致，暂不备份".to_string());
-        }
+    let via_cli = live.as_ref().is_some_and(|l| l.via_cli);
+    let local_email = user_status.as_deref().and_then(extract_email_from_vscdb_user_status);
+    if local_email.as_deref().is_some_and(|local| !local.eq_ignore_ascii_case(&email))
+        || (via_cli && local_email.is_none())
+    {
+        return Err("实时 IDE 登录账号与本地凭据账号不一致，暂不备份".to_string());
     }
     let plan_name = live.as_ref().and_then(|l| l.plan_name.clone());
     let usage = live.map(|l| l.usage);
@@ -981,7 +1079,7 @@ pub fn capture_current_ide_account(
         if profile_url.is_some() {
             existing.profile_url = profile_url;
         }
-        if plan_name.is_some() {
+        if via_cli || plan_name.is_some() {
             existing.plan_name = plan_name;
         }
         if usage.is_some() {
@@ -1100,7 +1198,7 @@ pub async fn login_new_ide_account_and_save(store: &mut AccountStore) -> Result<
         if read_vscdb_key(VSCDB_OAUTH_KEY).is_some()
             && read_vscdb_key(VSCDB_USER_STATUS_KEY).is_some()
         {
-            let live = fetch_ide_live_status().await.ok();
+            let live = fetch_live_status_for(true).await.ok();
             if let Ok(email) = capture_current_ide_account(store, live) {
                 save_store(store)?;
                 return Ok(email);
@@ -1217,6 +1315,47 @@ mod tests {
         assert!(status.via_cli);
         assert!(!status.usage.buckets.is_empty());
         assert!(status.usage.buckets.iter().all(|b| (0.0..=100.0).contains(&b.remaining_percent)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires installed IDE and matching authenticated official CLI"]
+    async fn cli_ide_live_smoke() {
+        let status = super::fetch_ide_live_status().await.expect("IDE status query succeeds");
+        assert!(status.via_cli);
+        assert!(!status.usage.buckets.is_empty());
+        let expected = status.email.clone();
+        let mut store = crate::models::AccountStore::default();
+        let email = super::capture_current_ide_account(&mut store, Some(status))
+            .expect("IDE credentials and queried quota match");
+        assert!(email.eq_ignore_ascii_case(&expected));
+        assert!(store.active_antigravity_ide_id.is_some());
+        assert!(store.antigravity_ide_accounts[0].usage.as_ref().is_some_and(|usage| !usage.buckets.is_empty()));
+        // No credentials are printed or saved.
+    }
+
+    #[tokio::test]
+    #[ignore = "requires desktop and IDE configured with the same authenticated CLI account"]
+    async fn cli_both_surfaces_smoke() {
+        let (desktop, ide) = super::fetch_cli_statuses(true, true).await;
+        let desktop = desktop.expect("desktop and CLI match");
+        let ide = ide.expect("IDE and CLI match");
+        assert!(desktop.email.eq_ignore_ascii_case(&ide.email));
+        assert!(desktop.via_cli && ide.via_cli);
+        assert!(!desktop.usage.buckets.is_empty() && !ide.usage.buckets.is_empty());
+        assert_eq!(desktop.usage.fetched_at, ide.usage.fetched_at);
+    }
+
+    #[test]
+    fn cli_result_is_independently_matched_to_each_surface() {
+        let payload = json!({"status":"SUCCESS","command":{"name":"usage","data":{
+            "groups":[{"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.5}]}]
+        }}});
+        let result = super::parse_cli_usage(&payload, "same@example.com".into());
+        assert!(super::validate_surface_cli(&result, Some("same@example.com"), Some("SAME@example.com"), false).is_ok());
+        assert!(super::validate_surface_cli(&result, Some("same@example.com"), Some("same@example.com"), true).is_ok());
+        assert!(super::validate_surface_cli(&result, Some("different@example.com"), Some("different@example.com"), true).is_err());
+        assert!(super::validate_surface_cli(&result, Some("same@example.com"), Some("changed@example.com"), true).is_err());
+        assert!(super::validate_surface_cli(&result, None, None, true).is_err());
     }
 
     #[test]

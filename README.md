@@ -5,7 +5,7 @@
 ## 功能
 - **Codex**：OAuth PKCE 浏览器登录授权、捕获当前 `~/.codex/auth.json`、根据服务端实际窗口显示免费及付费账号额度（5h、周、月等）与重置倒计时、一键切号并安全重启新版 `ChatGPT.app` / `Codex.app`
 - **Antigravity**：独立检测本地登录凭据和实时登录状态，兼容旧版 `language_server` 与新版官方 CLI（`agy usage --json`，1.5.22+）获取实际模型额度、macOS Keychain 与 `state.vscdb` 凭证管理、一键登录新账号与切换重启
-  - 新版 Antigravity：安装并登录[官方 CLI](https://antigravity.google/docs/cli/reference/)，且 CLI 与桌面登录邮箱一致时刷新额度；免费及 AI Plus 的每周额度与 Pro/Ultra 的不同窗口独立显示。CLI 无法确认桌面进程内部的会话状态，不会把其他账号额度写入当前账号。
+  - 新版 Antigravity：安装并登录[官方 CLI](https://antigravity.google/docs/cli/reference/)，桌面 App 和 IDE 分别校验自身登录邮箱；只有与 CLI 登录邮箱一致的账号才会刷新额度（同一账号在两端共用一次查询）；免费及 AI Plus 的每周额度与 Pro/Ultra 的不同窗口独立显示。CLI 无法确认 App 或 IDE 进程内部的会话状态，不会把其他账号额度写入当前账号。
 - **自动刷新**：默认每 1 分钟，可在窗口底部自定义 1–1440 分钟间隔并暂停/恢复；设置重启后保留，关闭窗口仍遵循设置，暂停不影响手动刷新，正在进行的刷新会正常结束。
 - **导入导出**：支持导出私有权限 JSON 备份，支持导入原生备份、Codex 扁平数组格式及单账号 `auth.json`
 - **菜单栏常驻**：实时显示 `CX xx% · AG xx%`，左键直达主窗口、右键快捷菜单，关闭窗口后按设定间隔静默轮询（可停止）
