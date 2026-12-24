@@ -85,7 +85,7 @@ jobs:
           chmod +x scripts/bundle-macos.sh
           ./scripts/bundle-macos.sh --target "${{ matrix.target }}" --arch-label "${{ matrix.arch_label }}" --package
           git diff --exit-code -- Cargo.lock Cargo.toml
-          lipo -verify_arch "${{ matrix.arch_label }}" "target/${{ matrix.target }}/release/ai-switcher"
+          lipo "target/${{ matrix.target }}/release/ai-switcher" -verify_arch "${{ matrix.arch_label }}"
           mkdir -p upload
           cp target/dist/*.dmg upload/
           cp target/dist/*.zip upload/
@@ -213,7 +213,7 @@ jobs:
             artifacts/macos-arm64/ai-switcher \
             artifacts/macos-x86_64/ai-switcher \
             -output "$UNIVERSAL_APP/Contents/MacOS/ai-switcher"
-          lipo -verify_arch arm64 x86_64 "$UNIVERSAL_APP/Contents/MacOS/ai-switcher"
+          lipo "$UNIVERSAL_APP/Contents/MacOS/ai-switcher" -verify_arch arm64 x86_64
           chmod +x "$UNIVERSAL_APP/Contents/MacOS/ai-switcher"
           cp assets/AppIcon.icns "$UNIVERSAL_APP/Contents/Resources/AppIcon.icns"
 
