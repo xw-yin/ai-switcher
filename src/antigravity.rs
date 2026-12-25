@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -6,7 +5,6 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE};
 use base64::Engine;
-use reqwest::Client;
 use rusqlite::Connection;
 use serde_json::Value;
 use uuid::Uuid;
@@ -286,7 +284,6 @@ fn write_app_storage_username(email: &str) -> Result<(), String> {
 
 #[derive(Debug, Clone)]
 pub enum LiveStatusError {
-    LoggedOut,
     Unavailable(String),
 }
 
@@ -305,211 +302,39 @@ pub struct LiveAntigravityStatus {
     pub usage: AntigravityUsage,
 }
 
-fn find_csrf_token<'a>(args: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        if arg == "--csrf_token" || arg == "--csrf-token" {
-            return args.next().filter(|token| !token.is_empty() && !token.starts_with("--"))
-                .map(str::to_string);
-        }
-        if let Some(token) = arg.strip_prefix("--csrf_token=").or_else(|| arg.strip_prefix("--csrf-token=")) {
-            if !token.is_empty() {
-                return Some(token.to_string());
-            }
-        }
-    }
-    None
-}
+// Use only the documented official CLI for live quota. Never discover
+// private language-server tokens or query undocumented remote interfaces.
+// usage --json arrived in 1.5.22; login --status (needed to bind quota to
+// the correct local account) arrived in 1.5.28.
+pub const MIN_CLI_VERSION: &str = "1.5.28";
+pub const CLI_INSTALL_URL: &str = "https://antigravity.google/docs/getting-started/?tab=cli";
+pub const CLI_AUTH_URL: &str = "https://antigravity.google/docs/install/?tab=cli";
 
-fn is_target_server(command: &str, for_ide: bool) -> bool {
-    let lower = command.to_ascii_lowercase();
-    let is_ide = lower.contains("antigravity ide") || lower.contains("antigravity-ide");
-    lower.contains("antigravity") && lower.contains("language_server") && is_ide == for_ide
-}
-
-#[cfg(unix)]
-fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String> {
-    let ps_out = Command::new("ps")
-        .args(["-ww", "-eo", "pid,args"])
-        .output()
-        .map_err(|e| format!("执行 ps 失败: {e}"))?;
-    let ps_text = String::from_utf8_lossy(&ps_out.stdout);
-
-    let mut target_pid: Option<String> = None;
-    let mut csrf_token: Option<String> = None;
-
-    for line in ps_text.lines() {
-        if !is_target_server(line, for_ide) {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(pid) = parts.next() else { continue };
-        if let Some(token) = find_csrf_token(parts) {
-            target_pid = Some(pid.to_string());
-            csrf_token = Some(token);
-            break;
-        }
-    }
-
-    let (Some(pid), Some(csrf)) = (target_pid, csrf_token) else {
-        return Err(if for_ide {
-            "未检测到运行中的 Antigravity IDE language_server".to_string()
-        } else {
-            "未检测到运行中的 Antigravity language_server".to_string()
-        });
-    };
-
-    let lsof_out = Command::new("lsof")
-        .args(["-nP", "-a", "-p", &pid, "-iTCP", "-sTCP:LISTEN"])
-        .output()
-        .map_err(|e| format!("执行 lsof 失败: {e}"))?;
-    let lsof_text = String::from_utf8_lossy(&lsof_out.stdout);
-
-    let mut ports = Vec::new();
-    for line in lsof_text.lines() {
-        if let Some(rest) = ["127.0.0.1:", "0.0.0.0:", "*:"]
-            .into_iter().find_map(|prefix| line.find(prefix).map(|idx| &line[idx + prefix.len()..]))
-        {
-            let port_str: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(port) = port_str.parse::<u16>() {
-                if !ports.contains(&port) {
-                    ports.push(port);
-                }
-            }
-        }
-    }
-
-    if ports.is_empty() {
-        return Err("未找到 Antigravity language_server 监听端口".to_string());
-    }
-
-    Ok((csrf, ports))
-}
-
-#[cfg(target_os = "windows")]
-fn discover_language_server(for_ide: bool) -> Result<(String, Vec<u16>), String> {
-    let system = sysinfo::System::new_all();
-    let mut target_pid: Option<u32> = None;
-    let mut csrf_token: Option<String> = None;
-
-    for (pid, proc) in system.processes() {
-        let cmd = proc.cmd();
-        let joined = cmd.join(" ");
-        if !is_target_server(&joined, for_ide) {
-            continue;
-        }
-        if let Some(token) = find_csrf_token(cmd.iter().map(String::as_str)) {
-            target_pid = Some(pid.as_u32());
-            csrf_token = Some(token);
-            break;
-        }
-    }
-
-    let (Some(pid), Some(csrf)) = (target_pid, csrf_token) else {
-        return Err("未检测到运行中的 Antigravity language_server".to_string());
-    };
-
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let netstat_out = Command::new("netstat")
-        .args(["-ano", "-p", "TCP"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("执行 netstat 失败: {e}"))?;
-    let text = String::from_utf8_lossy(&netstat_out.stdout);
-    let pid_str = pid.to_string();
-
-    let mut ports = Vec::new();
-    for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 5 && cols[3].eq_ignore_ascii_case("LISTENING") && cols[4] == pid_str {
-            if let Some(rest) = cols[1].strip_prefix("127.0.0.1:").or_else(|| cols[1].strip_prefix("0.0.0.0:")) {
-                if let Ok(port) = rest.parse::<u16>() {
-                    if !ports.contains(&port) {
-                        ports.push(port);
-                    }
-                }
-            }
-        }
-    }
-
-    if ports.is_empty() {
-        return Err("未找到 Antigravity language_server 监听端口".to_string());
-    }
-
-    Ok((csrf, ports))
-}
-
-fn classify_model_family(label: &str) -> &'static str {
-    let lower = label.to_ascii_lowercase();
-    if lower.contains("claude") {
-        "Claude"
-    } else if lower.contains("gemini") {
-        "Gemini"
-    } else if lower.contains("gpt") || lower.contains("o1") || lower.contains("o3") {
-        "GPT"
+pub fn cli_install_command() -> &'static str {
+    if cfg!(windows) {
+        "irm https://antigravity.google/cli/install.ps1 | iex"
     } else {
-        "Other"
+        "curl -fsSL https://antigravity.google/cli/install.sh | bash"
     }
 }
 
-async fn fetch_live_status_for(for_ide: bool) -> Result<LiveAntigravityStatus, LiveStatusError> {
-    let (csrf, ports) = discover_language_server(for_ide)?;
-    let client = Client::builder()
-        .danger_accept_invalid_certs(true)
-        .timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
-
-    let body = serde_json::json!({
-        "metadata": {
-            "ideName": "antigravity",
-            "extensionName": "antigravity",
-            "locale": "en"
-        }
-    });
-
-    let mut last_err = String::new();
-    for port in ports {
-        for scheme in ["https", "http"] {
-            let url = format!(
-                "{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus"
-            );
-            let res = client
-                .post(&url)
-                .header("Connect-Protocol-Version", "1")
-                .header("X-Codeium-Csrf-Token", &csrf)
-                .json(&body)
-                .send()
-                .await;
-
-            match res {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<Value>().await {
-                        Ok(payload) => match parse_user_status_payload(&payload) {
-                            Ok(status) => return Ok(status),
-                            Err(LiveStatusError::LoggedOut) => return Err(LiveStatusError::LoggedOut),
-                            Err(LiveStatusError::Unavailable(e)) => last_err = e,
-                        },
-                        Err(e) => last_err = format!("解析 GetUserStatus 失败: {e}"),
-                    }
-                }
-                Ok(resp) => {
-                    last_err = format!("HTTP {}", resp.status());
-                }
-                Err(e) => {
-                    last_err = e.to_string();
-                }
-            }
-        }
-    }
-
-    Err(LiveStatusError::Unavailable(format!("读取 Antigravity 状态失败: {last_err}")))
+fn parse_cli_version(output: &str) -> Option<semver::Version> {
+    output.split_whitespace().find_map(|part| {
+        let part = part.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':'));
+        semver::Version::parse(part.trim_start_matches('v')).ok()
+    })
 }
 
-// Newer Antigravity App builds authenticate the local language server through
-// an internal host bridge, rather than exposing a CSRF flag. Use Google's
-// supported, non-interactive CLI instead of trying to extract bridge credentials.
+fn validate_cli_version(output: &str) -> Result<semver::Version, String> {
+    let minimum = semver::Version::parse(MIN_CLI_VERSION).expect("valid minimum version");
+    let version = parse_cli_version(output)
+        .ok_or_else(|| format!("无法识别 agy 版本，请运行 agy update（需 {MIN_CLI_VERSION}+）"))?;
+    if version < minimum {
+        return Err(format!("agy {version} 版本过低，需 {MIN_CLI_VERSION}+；请运行 agy update"));
+    }
+    Ok(version)
+}
+
 fn find_agy_cli() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     #[cfg(target_os = "windows")]
@@ -523,6 +348,16 @@ fn find_agy_cli() -> Option<PathBuf> {
         if let Some(home) = dirs::home_dir() {
             candidates.push(home.join(".local").join("bin").join("agy"));
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
+        candidates.push(PathBuf::from("/usr/local/bin/agy"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        candidates.push(PathBuf::from("/usr/local/bin/agy"));
+        candidates.push(PathBuf::from("/usr/bin/agy"));
     }
     if let Some(path) = std::env::var_os("PATH") {
         let executable = if cfg!(windows) { "agy.exe" } else { "agy" };
@@ -559,11 +394,11 @@ fn parse_cli_login_email(output: &str) -> Option<String> {
 async fn cli_login_email(cli: &std::path::Path) -> Result<String, String> {
     let result = run_agy(cli, &["login", "--status"]).await?;
     if !result.status.success() {
-        return Err("Antigravity CLI 未登录，请使用 agy login 登录相同账号".into());
+        return Err("agy 未登录或状态检查失败，请在终端执行 agy login 并选择与当前 App/IDE 相同的 Google 账号".into());
     }
     parse_cli_login_email(&String::from_utf8_lossy(&result.stdout))
         .or_else(|| parse_cli_login_email(&String::from_utf8_lossy(&result.stderr)))
-        .ok_or_else(|| "Antigravity CLI 未返回可确认的登录邮箱".into())
+        .ok_or_else(|| "agy 未返回可核验的 Google 登录邮箱；请执行 agy login --status 检查授权，不会读取未核验账号额度".into())
 }
 
 fn parse_cli_usage(payload: &Value, email: String) -> Result<LiveAntigravityStatus, String> {
@@ -604,6 +439,9 @@ fn parse_cli_usage(payload: &Value, email: String) -> Result<LiveAntigravityStat
             });
         }
     }
+    if buckets.is_empty() {
+        return Err("agy 未返回可展示的真实额度，请执行 agy usage --json 查看官方提示".into());
+    }
     // A weekly-only account may be Free or AI Plus; do not infer a plan from
     // available models, quota windows, or absent fields.
     Ok(LiveAntigravityStatus {
@@ -639,18 +477,24 @@ fn surface_name(for_ide: bool) -> &'static str {
 // own account: only surfaces with the same local identity may use the result.
 async fn query_matching_cli(expected: &[&str]) -> Result<LiveAntigravityStatus, String> {
     let cli = find_agy_cli().ok_or_else(||
-        "请安装官方 agy CLI（1.5.22+）并登录相同账号以刷新额度".to_string())?;
-    tokio::time::timeout(Duration::from_secs(30), async {
+        format!("未检测到官方 agy CLI（需 {MIN_CLI_VERSION}+），请按使用指南安装"))?;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let version = run_agy(&cli, &["--version"]).await?;
+        if !version.status.success() {
+            return Err("agy 版本检查失败，请检查安装或运行 agy update".into());
+        }
+        let version_text = format!("{} {}", String::from_utf8_lossy(&version.stdout), String::from_utf8_lossy(&version.stderr));
+        validate_cli_version(&version_text)?;
         let before = cli_login_email(&cli).await?;
         if !expected.iter().any(|email| before.eq_ignore_ascii_case(email)) {
-            return Err("CLI 登录邮箱与当前账号不同，未读取其他账号额度".into());
+            return Err("agy 登录邮箱与桌面/IDE 当前账号不同，请核对 agy login --status 并登录对应账号；未读取其他账号额度".into());
         }
         let result = run_agy(&cli, &["usage", "--json"]).await?;
         if !result.status.success() {
-            return Err("Antigravity CLI 额度查询失败，请确认 CLI 版本和登录状态".into());
+            return Err("agy 额度查询失败；可在终端执行 agy usage --json 检查官方 CLI 的提示".into());
         }
         let payload: Value = serde_json::from_slice(&result.stdout)
-            .map_err(|_| "Antigravity CLI 额度响应无法解析".to_string())?;
+            .map_err(|_| "agy 已返回但无法解析额度响应，请更新 agy 后重试".to_string())?;
         let after = cli_login_email(&cli).await?;
         if !after.eq_ignore_ascii_case(&before) {
             return Err("刷新期间 CLI 登录账号发生变化，已放弃该次额度结果".into());
@@ -666,11 +510,11 @@ fn validate_surface_cli(
     for_ide: bool,
 ) -> Result<LiveAntigravityStatus, LiveStatusError> {
     let Some(expected) = expected else {
-        return Err(LiveStatusError::Unavailable(format!("未检测到 {} 本地账号凭据", surface_name(for_ide))));
+        return Err(LiveStatusError::Unavailable(format!("未检测到 {} 本地账号；请先在该应用登录并捕获当前账号", surface_name(for_ide))));
     };
     let status = result.as_ref().map_err(|error| LiveStatusError::Unavailable(error.clone()))?;
     if !status.email.eq_ignore_ascii_case(expected) {
-        return Err(LiveStatusError::Unavailable(format!("{} 与 CLI 登录邮箱不同，未读取其他账号额度", surface_name(for_ide))));
+        return Err(LiveStatusError::Unavailable(format!("{} 与 agy 登录邮箱不同，请登录对应账号；未读取其他账号额度", surface_name(for_ide))));
     }
     if !current.is_some_and(|email| email.eq_ignore_ascii_case(expected)) {
         return Err(LiveStatusError::Unavailable(format!("刷新期间 {} 登录账号发生变化，已放弃该次额度结果", surface_name(for_ide))));
@@ -699,14 +543,8 @@ async fn fetch_cli_statuses(
 }
 
 async fn fetch_surface_live_status(for_ide: bool) -> Result<LiveAntigravityStatus, LiveStatusError> {
-    match fetch_live_status_for(for_ide).await {
-        Ok(status) => Ok(status),
-        Err(LiveStatusError::LoggedOut) => Err(LiveStatusError::LoggedOut),
-        Err(LiveStatusError::Unavailable(_)) => {
-            let (desktop, ide) = fetch_cli_statuses(!for_ide, for_ide).await;
-            if for_ide { ide } else { desktop }
-        }
-    }
+    let (desktop, ide) = fetch_cli_statuses(!for_ide, for_ide).await;
+    if for_ide { ide } else { desktop }
 }
 
 pub async fn fetch_live_status() -> Result<LiveAntigravityStatus, LiveStatusError> {
@@ -717,100 +555,18 @@ pub async fn fetch_ide_live_status() -> Result<LiveAntigravityStatus, LiveStatus
     fetch_surface_live_status(true).await
 }
 
-fn parse_user_status_payload(payload: &Value) -> Result<LiveAntigravityStatus, LiveStatusError> {
-    // A successful RPC explicitly reporting logout is stronger evidence than
-    // a stale last-login username or a credential remaining on disk.
-    if payload.get("isLoggedIn").and_then(Value::as_bool) == Some(false)
-        || payload.get("userStatus").and_then(|status| status.get("isLoggedIn")).and_then(Value::as_bool) == Some(false)
-    {
-        return Err(LiveStatusError::LoggedOut);
-    }
-    let us = payload
-        .get("userStatus")
-        .ok_or_else(|| "响应缺少 userStatus".to_string())?;
-
-    let email = us
-        .get("email")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|email| email.contains('@') && !email.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "实时响应未提供 Antigravity 登录邮箱".to_string())?;
-
-    let plan_name = us
-        .get("planStatus")
-        .and_then(|p| p.get("planInfo"))
-        .and_then(|i| i.get("planName"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-
-    let mut family_map: BTreeMap<&'static str, (f64, Option<String>)> = BTreeMap::new();
-    if let Some(configs) = us
-        .get("cascadeModelConfigData")
-        .and_then(|d| d.get("clientModelConfigs"))
-        .and_then(Value::as_array)
-    {
-        for cfg in configs {
-            let Some(label) = cfg.get("label").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(qi) = cfg.get("quotaInfo") else {
-                continue;
-            };
-            let Some(remaining) = qi.get("remainingFraction").and_then(Value::as_f64) else {
-                continue;
-            };
-            let pct = (remaining * 100.0).clamp(0.0, 100.0);
-            let reset_time = qi
-                .get("resetTime")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let family = classify_model_family(label);
-
-            family_map
-                .entry(family)
-                .and_modify(|(cur_pct, cur_reset)| {
-                    if pct < *cur_pct {
-                        *cur_pct = pct;
-                        *cur_reset = reset_time.clone();
-                    }
-                })
-                .or_insert((pct, reset_time));
-        }
-    }
-
-    let buckets = family_map
-        .into_iter()
-        .map(|(label, (remaining_percent, reset_time))| AntigravityQuotaBucket {
-            label: label.to_string(),
-            remaining_percent,
-            reset_time,
-        })
-        .collect();
-
-    Ok(LiveAntigravityStatus {
-        email,
-        via_cli: false,
-        plan_name: plan_name.clone(),
-        usage: AntigravityUsage {
-            fetched_at: now_unix_seconds(),
-            plan_name,
-            buckets,
-        },
-    })
-}
-
 // A quota request is not a prerequisite for detecting a local login. Conversely,
 // a remembered username without credentials must not be presented as a verified login.
 pub async fn sync_login_status(store: &mut AccountStore) {
-    let (mut live, mut ide_live) = tokio::join!(fetch_live_status_for(false), fetch_live_status_for(true));
-    let desktop_fallback = matches!(&live, Err(LiveStatusError::Unavailable(_)));
-    let ide_fallback = matches!(&ide_live, Err(LiveStatusError::Unavailable(_)));
-    if desktop_fallback || ide_fallback {
-        let (desktop, ide) = fetch_cli_statuses(desktop_fallback, ide_fallback).await;
-        if desktop_fallback { live = desktop; }
-        if ide_fallback { ide_live = ide; }
-    }
+    let (live, ide_live) = fetch_cli_statuses(true, true).await;
+    store.antigravity_cli_hint = match &live {
+        Err(LiveStatusError::Unavailable(reason)) => Some(reason.clone()),
+        Ok(_) => None,
+    };
+    store.antigravity_ide_cli_hint = match &ide_live {
+        Err(LiveStatusError::Unavailable(reason)) => Some(reason.clone()),
+        Ok(_) => None,
+    };
 
     store.antigravity_login = match live {
         Ok(status) => {
@@ -833,10 +589,6 @@ pub async fn sync_login_status(store: &mut AccountStore) {
                 }
                 if via_cli { LoginStatus::CliVerifiedWithoutBackup(email) } else { LoginStatus::LiveWithoutBackup(email) }
             }
-        }
-        Err(LiveStatusError::LoggedOut) => {
-            store.active_antigravity_id = None;
-            LoginStatus::LoggedOut
         }
         Err(LiveStatusError::Unavailable(reason)) => capture_desktop_local_status(store, reason),
     };
@@ -864,10 +616,6 @@ pub async fn sync_login_status(store: &mut AccountStore) {
                 }
                 if via_cli { LoginStatus::CliVerifiedWithoutBackup(email) } else { LoginStatus::LiveWithoutBackup(email) }
             }
-        }
-        Err(LiveStatusError::LoggedOut) => {
-            store.active_antigravity_ide_id = None;
-            LoginStatus::LoggedOut
         }
         Err(LiveStatusError::Unavailable(reason)) => capture_ide_local_status(store, reason),
     };
@@ -1198,8 +946,7 @@ pub async fn login_new_ide_account_and_save(store: &mut AccountStore) -> Result<
         if read_vscdb_key(VSCDB_OAUTH_KEY).is_some()
             && read_vscdb_key(VSCDB_USER_STATUS_KEY).is_some()
         {
-            let live = fetch_live_status_for(true).await.ok();
-            if let Ok(email) = capture_current_ide_account(store, live) {
+            if let Ok(email) = capture_current_ide_account(store, None) {
                 save_store(store)?;
                 return Ok(email);
             }
@@ -1272,20 +1019,8 @@ pub async fn login_new_account_and_save(store: &mut AccountStore) -> Result<Stri
             continue;
         }
 
-        // CLI authentication is independent of the newly launched desktop.
-        // Do not accept its previously signed-in account as a fresh desktop login.
-        match fetch_live_status_for(false).await {
-            Ok(live) => {
-                if let Ok(email) = capture_current_account(store, Some(live)) {
-                    save_store(store)?;
-                    return Ok(email);
-                }
-                continue;
-            }
-            Err(LiveStatusError::LoggedOut) => continue,
-            Err(LiveStatusError::Unavailable(_)) => {}
-        }
-
+        // CLI login can be stale and is not evidence of a fresh desktop login.
+        // Use only the changed local identity and presence of fresh credentials.
         if let Some(username) = read_app_storage_username() {
             let changed = prev_email
                 .as_deref()
@@ -1302,7 +1037,6 @@ pub async fn login_new_account_and_save(store: &mut AccountStore) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
-    use super::parse_user_status_payload;
     use serde_json::json;
 
     // Opt-in smoke test on a machine with Antigravity and matching signed-in CLI.
@@ -1311,7 +1045,7 @@ mod tests {
     #[ignore = "requires an installed and authenticated Antigravity CLI"]
     async fn cli_live_smoke() {
         let status = super::fetch_live_status().await
-            .expect("new desktop falls back to matching signed-in Antigravity CLI");
+            .expect("desktop uses matching signed-in Antigravity CLI");
         assert!(status.via_cli);
         assert!(!status.usage.buckets.is_empty());
         assert!(status.usage.buckets.iter().all(|b| (0.0..=100.0).contains(&b.remaining_percent)));
@@ -1400,6 +1134,14 @@ mod tests {
     }
 
     #[test]
+    fn cli_does_not_verify_missing_quota_windows() {
+        let data = json!({"status":"SUCCESS","command":{"name":"usage","data":{
+            "groups":[{"name":"Gemini Models","buckets":[{"window":"weekly"}]}]
+        }}});
+        assert!(super::parse_cli_usage(&data, "free@example.com".into()).is_err());
+    }
+
+    #[test]
     fn cli_login_requires_explicit_authenticated_email() {
         assert_eq!(super::parse_cli_login_email("Signed in as free@example.com (Google OAuth).").as_deref(),
             Some("free@example.com"));
@@ -1408,50 +1150,21 @@ mod tests {
     }
 
     #[test]
-    fn groups_antigravity_models_by_family_and_takes_min_remaining() {
-        let payload = json!({
-            "userStatus": {
-                "email": "tester@gmail.com",
-                "planStatus": { "planInfo": { "planName": "Pro" } },
-                "cascadeModelConfigData": {
-                    "clientModelConfigs": [
-                        {
-                            "label": "Gemini 4 Neon (Medium)",
-                            "quotaInfo": { "remainingFraction": 0.92, "resetTime": "2026-11-24T09:34:01Z" }
-                        },
-                        {
-                            "label": "Gemini 3.8 Flash (High)",
-                            "quotaInfo": { "remainingFraction": 0.85, "resetTime": "2026-11-24T09:00:00Z" }
-                        },
-                        {
-                            "label": "Claude Opus 5.5 (Low)",
-                            "quotaInfo": { "remainingFraction": 1.0, "resetTime": "2026-11-24T10:08:56Z" }
-                        }
-                    ]
-                }
-            }
-        });
-
-        let status = parse_user_status_payload(&payload).expect("parse status");
-        assert_eq!(status.email, "tester@gmail.com");
-        assert_eq!(status.plan_name.as_deref(), Some("Pro"));
-        assert_eq!(status.usage.buckets.len(), 2);
-        assert_eq!(status.usage.buckets[0].label, "Claude");
-        assert!((status.usage.buckets[0].remaining_percent - 100.0).abs() < 0.01);
-        assert_eq!(status.usage.buckets[1].label, "Gemini");
-        assert!((status.usage.buckets[1].remaining_percent - 85.0).abs() < 0.01);
+    fn cli_version_requires_supported_identity_command() {
+        assert!(super::validate_cli_version("1.5.22").is_err());
+        assert!(super::validate_cli_version("1.5.27").is_err());
+        assert!(super::validate_cli_version("agy 1.5.28").is_ok());
+        assert!(super::validate_cli_version("v1.6.4").is_ok());
+        assert!(super::validate_cli_version("invalid").is_err());
+        assert!(super::validate_cli_version("1.5.28-beta.1").is_err());
     }
 
     #[test]
-    fn login_detection_accepts_free_account_without_quota() {
-        let status = parse_user_status_payload(&json!({
-            "userStatus": {"email":"free@example.com", "planStatus":{"planInfo":{"planName":"Free"}}}
-        })).expect("logged in without quotas");
-        assert_eq!(status.email, "free@example.com");
-        assert_eq!(status.plan_name.as_deref(), Some("Free"));
-        assert!(status.usage.buckets.is_empty());
-        assert!(matches!(parse_user_status_payload(&json!({"isLoggedIn":false})), Err(super::LiveStatusError::LoggedOut)));
-        assert!(matches!(parse_user_status_payload(&json!({"userStatus":{}})), Err(super::LiveStatusError::Unavailable(_))));
+    fn cli_install_command_is_platform_appropriate() {
+        let command = super::cli_install_command();
+        assert!(command.contains("https://antigravity.google/cli/install."));
+        if cfg!(windows) { assert!(command.contains("ps1")); }
+        else { assert!(command.contains("install.sh")); }
     }
 
     #[test]
@@ -1460,16 +1173,6 @@ mod tests {
         let nested = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("tester@example.com");
         let outer = base64::engine::general_purpose::STANDARD.encode(format!("\u{1}{nested}"));
         assert_eq!(super::extract_email_from_vscdb_user_status(&outer).as_deref(), Some("tester@example.com"));
-    }
-
-    #[test]
-    fn recognizes_csrf_flag_forms_and_correct_app() {
-        assert_eq!(super::find_csrf_token(["--csrf_token", "abc"]).as_deref(), Some("abc"));
-        assert_eq!(super::find_csrf_token(["--csrf_token=abc"]).as_deref(), Some("abc"));
-        assert_eq!(super::find_csrf_token(["--csrf-token", "--other"]), None);
-        assert!(super::is_target_server("/Applications/Antigravity IDE.app/language_server --csrf_token=a", true));
-        assert!(super::is_target_server("/Applications/Antigravity.app/language_server --csrf-token abc", false));
-        assert!(!super::is_target_server("/other/language_server --csrf_token abc", false));
     }
 
     #[test]

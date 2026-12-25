@@ -133,7 +133,6 @@ pub enum LoginStatus {
     CliVerified(String),
     CliVerifiedWithoutBackup(String),
     NotDetected,
-    LoggedOut,
 }
 
 impl LoginStatus {
@@ -153,7 +152,6 @@ impl LoginStatus {
             Self::CliVerified(email) => format!("登录状态：CLI 已验证 · {email}"),
             Self::CliVerifiedWithoutBackup(email) => format!("登录状态：CLI 已验证 · {email}（本地凭据未备份）"),
             Self::NotDetected => "登录状态：未检测到有效凭据（未确认登出）".into(),
-            Self::LoggedOut => "登录状态：已登出，请重新登录".into(),
         }
     }
 }
@@ -177,6 +175,11 @@ pub struct AccountStore {
     pub antigravity_login: LoginStatus,
     #[serde(skip)]
     pub antigravity_ide_login: LoginStatus,
+    // Ephemeral, account-specific guide text, not persisted or exported.
+    #[serde(skip)]
+    pub antigravity_cli_hint: Option<String>,
+    #[serde(skip)]
+    pub antigravity_ide_cli_hint: Option<String>,
 }
 
 pub fn now_unix_seconds() -> i64 {

@@ -134,6 +134,7 @@ pub struct MainView {
     status_message: String,
     tray: Option<Rc<TrayController>>,
     export_modal: Option<ExportSelection>,
+    cli_guide_expanded: Option<bool>,
     available_update: Option<AvailableUpdate>,
     update_busy: bool,
     update_message: String,
@@ -156,6 +157,7 @@ impl MainView {
             status_message: if refreshing { "正在刷新额度...".into() } else { "就绪".into() },
             tray,
             export_modal: None,
+            cli_guide_expanded: None,
             available_update: None,
             update_busy: false,
             update_message: String::new(),
@@ -1938,13 +1940,71 @@ impl Render for MainView {
             .p(px(16.0))
             .overflow_y_scroll();
 
-        if let Some(login) = match self.platform {
+        if let Some((login, hint)) = match self.platform {
             Platform::Codex => None,
-            Platform::Antigravity => Some(&self.store.antigravity_login),
-            Platform::AntigravityIde => Some(&self.store.antigravity_ide_login),
+            Platform::Antigravity => Some((&self.store.antigravity_login, self.store.antigravity_cli_hint.as_deref())),
+            Platform::AntigravityIde => Some((&self.store.antigravity_ide_login, self.store.antigravity_ide_cli_hint.as_deref())),
         } {
+            let verified = matches!(login, crate::models::LoginStatus::CliVerified(_) | crate::models::LoginStatus::CliVerifiedWithoutBackup(_));
+            let expanded = self.cli_guide_expanded.unwrap_or(!verified);
+            let guide_button = |id: &'static str, label: &'static str, command: &'static str| {
+                div().id(id).px(px(6.0)).py(px(3.0)).rounded(px(4.0))
+                    .bg(rgb(0x2b2f3a)).text_color(rgb(TEXT_PRIMARY)).cursor_pointer()
+                    .hover(|style| style.bg(rgb(BORDER_SUBTLE)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()));
+                        this.status_message = "命令已复制，请在终端执行".into();
+                        cx.notify();
+                    }))
+                    .child(label)
+            };
+            let help = div().id("agy-official-docs").text_color(rgb(ACCENT_BLUE))
+                .cursor_pointer().child("官方安装")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Err(error) = crate::process::open_url(antigravity::CLI_INSTALL_URL) {
+                        this.status_message = format!("打开官网失败：{error}");
+                        cx.notify();
+                    }
+                }));
+            let auth_help = div().id("agy-auth-docs").text_color(rgb(ACCENT_BLUE))
+                .cursor_pointer().child("账号帮助")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Err(error) = crate::process::open_url(antigravity::CLI_AUTH_URL) {
+                        this.status_message = format!("打开官网失败：{error}");
+                        cx.notify();
+                    }
+                }));
             list = list.child(div().px(px(10.0)).py(px(8.0)).rounded(px(6.0))
-                .bg(rgb(BG_CARD)).text_xs().text_color(rgb(TEXT_SECONDARY)).child(login.text()));
+                .bg(rgb(BG_CARD)).text_xs().text_color(rgb(TEXT_SECONDARY))
+                .flex().flex_col().gap(px(8.0))
+                .child(div().flex().items_center().gap(px(8.0))
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(login.text()))
+                    .child(div().id("toggle-cli-guide").flex_shrink_0().cursor_pointer()
+                        .text_color(if verified { rgb(ACCENT_GREEN) } else { rgb(ACCENT_BLUE) })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cli_guide_expanded = Some(!expanded);
+                            cx.notify();
+                        }))
+                        .child(if expanded { "收起 CLI 指南" } else { "CLI 使用指南" })))
+                .when(expanded, |panel| panel
+                    .when_some(hint.map(str::to_string), |panel, reason| {
+                        panel.child(div().text_color(rgb(ACCENT_AMBER)).whitespace_normal().child(reason))
+                    })
+                    .child(div().flex().items_center().gap(px(6.0))
+                        .child(div().flex_1().min_w(px(0.0)).whitespace_normal().child(format!("1. 安装或更新官方 agy（{}+）", antigravity::MIN_CLI_VERSION)))
+                        .child(help)
+                        .child(guide_button("agy-copy-install", "复制安装", antigravity::cli_install_command()))
+                        .child(guide_button("agy-copy-update", "复制更新", "agy update")))
+                    .child(div().flex().items_center().gap(px(6.0))
+                        .child(div().flex_1().min_w(px(0.0)).whitespace_normal().child("2. 在终端登录与 App/IDE 相同的 Google 账号"))
+                        .child(auth_help)
+                        .child(guide_button("agy-copy-login", "复制登录", "agy login"))
+                        .child(guide_button("agy-copy-status", "复制状态", "agy login --status")))
+                    .child(div().text_color(rgb(TEXT_MUTED)).whitespace_normal()
+                        .child("如需切换 CLI 账号，请先确认现有会话，再按官方帮助退出并重新登录；本工具不会自动退出账号。"))
+                    .child(div().flex().items_center().gap(px(6.0))
+                        .child(div().flex_1().min_w(px(0.0)).whitespace_normal().child("3. 登录后点击底部「刷新」；仅显示已核验同账号的额度"))
+                        .child(guide_button("agy-copy-usage", "复制查询", "agy usage --json")))));
         }
 
         match self.platform {
