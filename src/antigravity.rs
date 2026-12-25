@@ -367,9 +367,50 @@ fn find_agy_cli() -> Option<PathBuf> {
     candidates.into_iter().find(|path| path.is_file())
 }
 
-async fn run_agy(cli: &std::path::Path, args: &[&str]) -> Result<std::process::Output, String> {
+#[derive(Clone, Copy)]
+enum AgyCommand {
+    Version,
+    LoginBefore,
+    Usage,
+    LoginAfter,
+}
+
+impl AgyCommand {
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Self::Version => &["--version"],
+            Self::LoginBefore | Self::LoginAfter => &["login", "--status"],
+            Self::Usage => &["usage", "--json"],
+        }
+    }
+
+    fn timeout(self) -> Duration {
+        // Login can wait for the native keyring; usage also makes a network
+        // request. A uniform 15s limit kills valid slow queries on Windows.
+        Duration::from_secs(match self {
+            Self::Version => 15,
+            Self::LoginBefore | Self::LoginAfter => 30,
+            Self::Usage => 60,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Version => "版本检测（agy --version）",
+            Self::LoginBefore => "刷新前账号核验（agy login --status）",
+            Self::Usage => "额度查询（agy usage --json）",
+            Self::LoginAfter => "刷新后账号核验（agy login --status）",
+        }
+    }
+
+    fn timeout_error(self) -> String {
+        format!("Antigravity CLI {} 超时（{} 秒），请在终端检查对应命令后重试", self.label(), self.timeout().as_secs())
+    }
+}
+
+async fn run_agy(cli: &std::path::Path, operation: AgyCommand) -> Result<std::process::Output, String> {
     let mut command = tokio::process::Command::new(cli);
-    command.args(args)
+    command.args(operation.args())
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -377,9 +418,9 @@ async fn run_agy(cli: &std::path::Path, args: &[&str]) -> Result<std::process::O
         .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     command.creation_flags(0x0800_0000);
-    tokio::time::timeout(Duration::from_secs(15), command.output())
-        .await.map_err(|_| "Antigravity CLI 查询超时".to_string())?
-        .map_err(|_| "无法启动 Antigravity CLI".to_string())
+    tokio::time::timeout(operation.timeout(), command.output())
+        .await.map_err(|_| operation.timeout_error())?
+        .map_err(|_| format!("无法启动 Antigravity CLI {} 命令", operation.label()))
 }
 
 fn parse_cli_login_email(output: &str) -> Option<String> {
@@ -391,8 +432,8 @@ fn parse_cli_login_email(output: &str) -> Option<String> {
     })
 }
 
-async fn cli_login_email(cli: &std::path::Path) -> Result<String, String> {
-    let result = run_agy(cli, &["login", "--status"]).await?;
+async fn cli_login_email(cli: &std::path::Path, operation: AgyCommand) -> Result<String, String> {
+    let result = run_agy(cli, operation).await?;
     if !result.status.success() {
         return Err("agy 未登录或状态检查失败，请在终端执行 agy login 并选择与当前 App/IDE 相同的 Google 账号".into());
     }
@@ -478,29 +519,30 @@ fn surface_name(for_ide: bool) -> &'static str {
 async fn query_matching_cli(expected: &[&str]) -> Result<LiveAntigravityStatus, String> {
     let cli = find_agy_cli().ok_or_else(||
         format!("未检测到官方 agy CLI（需 {MIN_CLI_VERSION}+），请按使用指南安装"))?;
-    tokio::time::timeout(Duration::from_secs(45), async {
-        let version = run_agy(&cli, &["--version"]).await?;
-        if !version.status.success() {
-            return Err("agy 版本检查失败，请检查安装或运行 agy update".into());
-        }
-        let version_text = format!("{} {}", String::from_utf8_lossy(&version.stdout), String::from_utf8_lossy(&version.stderr));
-        validate_cli_version(&version_text)?;
-        let before = cli_login_email(&cli).await?;
-        if !expected.iter().any(|email| before.eq_ignore_ascii_case(email)) {
-            return Err("agy 登录邮箱与桌面/IDE 当前账号不同，请核对 agy login --status 并登录对应账号；未读取其他账号额度".into());
-        }
-        let result = run_agy(&cli, &["usage", "--json"]).await?;
-        if !result.status.success() {
-            return Err("agy 额度查询失败；可在终端执行 agy usage --json 检查官方 CLI 的提示".into());
-        }
-        let payload: Value = serde_json::from_slice(&result.stdout)
-            .map_err(|_| "agy 已返回但无法解析额度响应，请更新 agy 后重试".to_string())?;
-        let after = cli_login_email(&cli).await?;
-        if !after.eq_ignore_ascii_case(&before) {
-            return Err("刷新期间 CLI 登录账号发生变化，已放弃该次额度结果".into());
-        }
-        parse_cli_usage(&payload, before)
-    }).await.map_err(|_| "Antigravity CLI 刷新超时".to_string())?
+    // Each stage has its own bounded timeout (at most 135s in total).
+    // Do not impose a shorter global deadline that can terminate the final
+    // account verification even when all commands are within their limits.
+    let version = run_agy(&cli, AgyCommand::Version).await?;
+    if !version.status.success() {
+        return Err("agy 版本检查失败，请检查安装或运行 agy update".into());
+    }
+    let version_text = format!("{} {}", String::from_utf8_lossy(&version.stdout), String::from_utf8_lossy(&version.stderr));
+    validate_cli_version(&version_text)?;
+    let before = cli_login_email(&cli, AgyCommand::LoginBefore).await?;
+    if !expected.iter().any(|email| before.eq_ignore_ascii_case(email)) {
+        return Err("agy 登录邮箱与桌面/IDE 当前账号不同，请核对 agy login --status 并登录对应账号；未读取其他账号额度".into());
+    }
+    let result = run_agy(&cli, AgyCommand::Usage).await?;
+    if !result.status.success() {
+        return Err("agy 额度查询失败；可在终端执行 agy usage --json 检查官方 CLI 的提示".into());
+    }
+    let payload: Value = serde_json::from_slice(&result.stdout)
+        .map_err(|_| "agy 已返回但无法解析额度响应，请更新 agy 后重试".to_string())?;
+    let after = cli_login_email(&cli, AgyCommand::LoginAfter).await?;
+    if !after.eq_ignore_ascii_case(&before) {
+        return Err("刷新期间 CLI 登录账号发生变化，已放弃该次额度结果".into());
+    }
+    parse_cli_usage(&payload, before)
 }
 
 fn validate_surface_cli(
@@ -1077,6 +1119,18 @@ mod tests {
         assert!(desktop.via_cli && ide.via_cli);
         assert!(!desktop.usage.buckets.is_empty() && !ide.usage.buckets.is_empty());
         assert_eq!(desktop.usage.fetched_at, ide.usage.fetched_at);
+    }
+
+    #[test]
+    fn cli_timeouts_are_stage_specific_and_bounded() {
+        use super::AgyCommand;
+        let operations = [AgyCommand::Version, AgyCommand::LoginBefore, AgyCommand::Usage, AgyCommand::LoginAfter];
+        assert_eq!(operations.map(|operation| operation.timeout().as_secs()), [15, 30, 60, 30]);
+        assert_eq!(operations.iter().map(|operation| operation.timeout().as_secs()).sum::<u64>(), 135);
+        assert_eq!(AgyCommand::Usage.args(), &["usage", "--json"]);
+        assert!(AgyCommand::Usage.timeout_error().contains("60 秒"));
+        assert!(AgyCommand::LoginBefore.timeout_error().contains("刷新前"));
+        assert!(AgyCommand::LoginAfter.timeout_error().contains("刷新后"));
     }
 
     #[test]
